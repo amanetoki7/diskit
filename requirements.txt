@@ -1,0 +1,6 @@
+# Mirrors install_requires in setup.py.
+# httpx needs the floor: the client passes proxy= to AsyncClient, which
+# arrived in 0.26 replacing proxies=.
+httpx[socks]>=0.26
+# The gateway (WebSocket). 11 and 13+ are both handled.
+websockets>=11
