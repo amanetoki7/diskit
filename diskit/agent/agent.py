@@ -11,13 +11,13 @@ import contextlib
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, AsyncIterator
 
 from ..client.client import Client
 from ..constants import RelationshipType
 from ..errors import CannotSendToUser, UnknownUser
 from ..message import Message
-from .config import AgentConfig
+from .config import DEFAULT_SYSTEM_PROMPT, AgentConfig
 from .context import (
     MEMORY_SYSTEM_PROMPT,
     ContextStore,
@@ -28,6 +28,7 @@ from .context import (
 )
 from .history import read_dm_history
 from .llm import OpenAICompatibleClient
+from .reply import HANDOFF, RETRY_INSTRUCTION, hold_opening, identity_claim, requests_human
 from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
 
@@ -420,21 +421,52 @@ class ResponseAgent:
         limit = self.config.max_message_length
         return [text[i:i + limit] for i in range(0, len(text), limit)]
 
-    async def _generate_text(self, messages: list[dict[str, Any]]) -> str:
-        """Generates a full visible answer (used when delivery is reserved)."""
-        if self.config.stream:
-            content = ''
-            thought_filter = ThoughtFilter()
-            async for token in self.llm.stream(messages, **self._llm_options()):
-                if token:
-                    content += thought_filter.feed(token)
-            content += thought_filter.flush()
-            return content.strip()
-        answer = await self.llm.complete(messages, **self._llm_options())
-        return strip_thoughts(answer).strip()
+    async def _visible_deltas(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        if not self.config.stream:
+            answer = await self.llm.complete(messages, **self._llm_options())
+            yield strip_thoughts(answer).strip()
+            return
+        thought_filter = ThoughtFilter()
+        async for token in self.llm.stream(messages, **self._llm_options()):
+            if token and (visible := thought_filter.feed(token)):
+                yield visible
+        if tail := thought_filter.flush():
+            yield tail
+
+    async def _reply_deltas(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        """Check the opening before publishing. Never retry after a visible delta."""
+        for attempt in range(2):
+            checking = self.config.system_prompt == DEFAULT_SYSTEM_PROMPT
+            pending = ''
+            async for delta in self._visible_deltas(messages):
+                if not checking:
+                    yield delta
+                    continue
+                pending += delta
+                if not self.config.stream or hold_opening(pending):
+                    continue
+                checking = False
+                yield pending
+            if not checking:
+                return
+            if pending.lstrip().startswith(HANDOFF):
+                logger.info('manual reply requested by model')
+                return
+            if not identity_claim(pending):
+                if pending:
+                    yield pending
+                return
+            if attempt:
+                logger.info('manual reply needed after repeated identity claim')
+                return
+            logger.info('retrying off-topic identity claim')
+            system = {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT + '\n\n' + RETRY_INSTRUCTION}
+            messages = [system, *messages[1:]]
+
+    async def _generate_text(self, messages: list[dict[str, str]]) -> str:
+        return ''.join([delta async for delta in self._reply_deltas(messages)]).strip()
 
     async def _send_answer(self, target: Message, answer: str) -> Message | None:
-        answer = strip_thoughts(answer).strip()
         if not answer:
             return None
         chunks = self._split(answer)
@@ -445,14 +477,12 @@ class ResponseAgent:
                 first = sent
         return first
 
-    async def _respond_stream(self, target: Message, messages: list[dict[str, Any]]) -> Message | None:
+    async def _respond_stream(self, target: Message, messages: list[dict[str, str]]) -> Message | None:
         content = ''
         sent: list[Message] = []
         rendered: list[str] = []
         last_edit = 0.0
-        limit = self.config.max_message_length
         interval = self.config.edit_interval
-        thought_filter = ThoughtFilter()
 
         async def flush(force: bool) -> None:
             nonlocal content, last_edit
@@ -492,17 +522,8 @@ class ResponseAgent:
                 rendered[last] = segments[last]
                 last_edit = now
 
-        stream = self.llm.stream(messages, **self._llm_options())
-        async for token in stream:
-            if not token:
-                continue
-            visible = thought_filter.feed(token)
-            if visible:
-                content += visible
-                await flush(False)
-        tail = thought_filter.flush()
-        if tail:
-            content += tail
+        async for visible in self._reply_deltas(messages):
+            content += visible
             await flush(False)
         await flush(True)
         return sent[0] if sent else None
@@ -521,6 +542,9 @@ class ResponseAgent:
         """
         if not self._matches(message, self_id):
             return None
+        if self.config.system_prompt == DEFAULT_SYSTEM_PROMPT and requests_human(message.content):
+            logger.info('manual reply requested for message %s', message.id)
+            return None
         self._track_monitored_message(message)
 
         await self._send_typing(message.channel_id)
@@ -535,7 +559,6 @@ class ResponseAgent:
             friend_ok = await self._check_friend(peer_id)
 
             if friend_ok is False:
-                await self._request_friend(peer_id)
                 # Cannot send to a non-friend: generate the reply now and
                 # keep it in the reservation queue until friendship exists.
                 text = await self._generate_text(messages)
@@ -555,13 +578,12 @@ class ResponseAgent:
                         await self._reserve_and_request(message, text, reason='send_failed')
                         return None
                     raise
-            answer = await self.llm.complete(messages, **self._llm_options())
+            answer = await self._generate_text(messages)
             try:
                 return await self._send_answer(message, answer)
             except Exception as exc:
                 if _is_not_friend_error(exc):
-                    await self._reserve_and_request(
-                        message, strip_thoughts(answer).strip(), reason='send_failed')
+                    await self._reserve_and_request(message, answer, reason='send_failed')
                     return None
                 raise
         except asyncio.CancelledError:
@@ -598,9 +620,11 @@ class ResponseAgent:
         ready = getattr(session, 'ready', None)
         if ready is not None and getattr(ready, 'user', None) is not None:
             self._self_id = str(ready.user.id)
-        logger.info('watching DM channels %s as %s (stream=%s, model=%s)',
+        prompt = ('amanetoki-v2' if self.config.system_prompt == DEFAULT_SYSTEM_PROMPT
+                  else 'custom' if self.config.system_prompt else 'none')
+        logger.info('watching DM channels %s as %s (stream=%s, model=%s, prompt=%s)',
                     sorted(self.channel_ids), self._self_id, self.config.stream,
-                    self.config.model)
+                    self.config.model, prompt)
         await self._sync_ready(ready)
 
         queue: asyncio.Queue[Message | None] = asyncio.Queue()

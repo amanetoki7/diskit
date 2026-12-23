@@ -166,11 +166,14 @@ Replies to messages in one or more DM channels through an OpenAI-compatible API.
 - Shows a typing indicator before calling the API and keeps refreshing it while generating.
 - Sends the answer as a reply to the incoming message.
 - Hides `<thought>...</thought>` reasoning blocks and keeps the typing indicator running while the model thinks.
-- `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the reply on the first token and edits it as tokens arrive.
+- `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the opening and edits the reply as tokens arrive. The bundled prompt buffers possible handoff markers and identity preambles before publishing them.
 - Long answers are split at Discord's 2000-character limit.
 - Uses Discord's profile `404` / code `10013` ("Unknown User") as the not-friend flag, and also handles `50007` send failures. For monitored channels only, replies that cannot be sent are kept in `RESPONSE_AGENT_DATA_DIR/reservations.json`; friend requests are sent automatically when a monitored friend is removed or a reply is blocked, and reserved replies are delivered once friendship is restored.
 - The default [雨音とき persona](diskit/agent/amanetoki.md) is bundled with the package and available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. The agent appends Discord-specific guidance on roles and available capabilities. No reference archives are required.
 - Both providers and both streaming modes share the same default. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source, the UTF-8 file wins.
+- The bundled character replies in the first person. Direct questions about the actual sender and requests for the account owner can be left to the owner for that turn. A detected identity preamble triggers one retry before sending. Repeated matches are neither sent nor queued. Custom prompts bypass these checks.
+
+Startup logs show `prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`. The CLI logs to stderr and keeps no local log file of full conversations or API payloads. The runtime and API provider may keep separate records.
 
 #### DM history and memory
 

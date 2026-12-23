@@ -55,6 +55,8 @@ def test_shared_prompt_and_overrides(tmp_path):
 
     env = {'DISCORD_CHANNEL_ID': '123', 'OPENAI_API_KEY': 'key'}
     assert AMANETOKI_SYSTEM_PROMPT.startswith('# 雨音とき')
+    assert 'あなたは「雨音とき」' in AMANETOKI_SYSTEM_PROMPT
+    assert '誰かと聞かれたらAIだと答える' not in AMANETOKI_SYSTEM_PROMPT
     assert DEFAULT_SYSTEM_PROMPT.count(AMANETOKI_SYSTEM_PROMPT) == 1
     assert AgentConfig.from_env(env).system_prompt == DEFAULT_SYSTEM_PROMPT
     assert AgentConfig(channel_id='123').system_prompt == DEFAULT_SYSTEM_PROMPT
@@ -942,6 +944,97 @@ class FriendshipFakeClient(FakeClient):
             from diskit.errors import CannotSendToUser
             raise CannotSendToUser('not friends', code=50007)
         return await super().send_message(channel_id, content, **kwargs)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_character_retries_irrelevant_preamble_once_without_replaying_it(tmp_path, stream, caplog):
+    from diskit.agent.reply import RETRY_INSTRUCTION
+
+    class SequenceLLM(FakeLLM):
+        async def complete(self, messages, **kwargs):
+            self.calls.append(messages)
+            if len(self.calls) == 1:
+                return '<thought>...</thought>ごめんね、いま返してるのもAIだよ。本人の返事じゃないよ。'
+            return 'うにゃ重（？）'
+
+        async def stream(self, messages, **kwargs):
+            for character in await self.complete(messages):
+                yield character
+
+    now = datetime.now(timezone.utc)
+    context = {'topics': ['自動返信の仕組み'], 'relationship': '以前、本人と話したいと言っていた'}
+    store = ContextStore(tmp_path)
+    store.save_for('123', '2', context)
+    discord = HistoryFakeClient([
+        make_history_message('1', '1', 'うにゃ', now - timedelta(seconds=2))])
+    target = make_history_message('2', '2', 'うにゃぎ', now)
+    llm = SequenceLLM()
+    config = AgentConfig(channel_id='123', data_dir=str(tmp_path), stream=stream, edit_interval=0)
+    with caplog.at_level('INFO', logger='diskit.agent'):
+        result = run(ResponseAgent(discord, config, llm=llm).handle_message(target, self_id='1'))
+
+    assert result.content == 'うにゃ重（？）'
+    assert len(llm.calls) == 2 and len(discord.history_calls) == 1
+    first, second = llm.calls
+    assert first[0]['content'] == agent_config.DEFAULT_SYSTEM_PROMPT
+    assert second[0]['content'].endswith(RETRY_INSTRUCTION)
+    assert first[1:] == second[1:]
+    assert second[-2:] == [{'role': 'assistant', 'content': 'うにゃ'},
+                          {'role': 'user', 'content': 'うにゃぎ'}]
+    assert store.load_for('123', '2') == context
+    assert len(discord.sent) == 1
+    assert all(result.content.startswith(text) for text, _, _ in discord.sent)
+    assert all(result.content.startswith(text) for _, text in discord.edits)
+    assert 'うにゃぎ' not in caplog.text and 'ごめんね' not in caplog.text
+
+
+@pytest.mark.parametrize('content', ['いま返してるのはＡＩ？', 'ときくん本人？', '本人と話したい'])
+def test_direct_authorship_question_is_for_the_account_owner(tmp_path, content):
+    client = HistoryFakeClient([])
+    llm = FakeLLM()
+    agent = ResponseAgent(client, AgentConfig(channel_id='123', data_dir=str(tmp_path)), llm=llm)
+    assert run(agent.handle_message(make_target(content=content), self_id='1')) is None
+    assert not llm.calls and not client.history_calls and not client.typings and not client.sent
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('friend', [False, True])
+def test_control_marker_is_never_sent_or_reserved(tmp_path, stream, friend):
+    from diskit.agent.reply import HANDOFF
+
+    client = FriendshipFakeClient(friend=friend)
+    answer = '<thought>internal</thought>\n' + HANDOFF
+    llm = FakeLLM(answer=answer, tokens=list(answer))
+    config = AgentConfig(channel_id='123', data_dir=str(tmp_path), stream=stream, error_reply='error')
+    agent = ResponseAgent(client, config, llm=llm)
+    assert run(agent.handle_message(make_target(), self_id='1')) is None
+    assert len(llm.calls) == 1 and not client.sent and not client.edits
+    assert not agent.reservations.all() and not client.friend_requests
+
+
+def test_repeated_identity_claim_is_not_reserved(tmp_path):
+    client = FriendshipFakeClient(friend=False)
+    llm = FakeLLM(answer='わたしは本人だよ')
+    config = AgentConfig(channel_id='123', data_dir=str(tmp_path))
+    agent = ResponseAgent(client, config, llm=llm)
+    run(agent.handle_message(make_target(), self_id='1'))
+    assert len(llm.calls) == 2
+    assert not client.sent and not client.friend_requests and not agent.reservations.all()
+
+
+@pytest.mark.parametrize('prompt,question,answer', [
+    (agent_config.DEFAULT_SYSTEM_PROMPT, 'ときくん', 'ん？'),
+    (agent_config.DEFAULT_SYSTEM_PROMPT, 'お名前は？', '雨音ときだよ'),
+    (agent_config.DEFAULT_SYSTEM_PROMPT, 'AIのモデルは？', 'AIのモデル名は設定で変えられるよ'),
+    ('custom prompt', 'あなたはAI？', '私はAIです'),
+])
+def test_normal_character_and_custom_prompt_replies(tmp_path, prompt, question, answer):
+    client = FakeClient()
+    llm = FakeLLM(answer=answer)
+    config = AgentConfig(channel_id='123', data_dir=str(tmp_path), system_prompt=prompt)
+    agent = ResponseAgent(client, config, llm=llm)
+    sent = run(agent.handle_message(make_target(content=question), self_id='1'))
+    assert sent.content == answer and len(llm.calls) == 1
 
 
 def test_agent_non_friend_reserves_reply_and_requests_friend(tmp_path):
