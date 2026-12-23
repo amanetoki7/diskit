@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..client.client import Client
+from ..constants import RelationshipType
+from ..errors import CannotSendToUser, UnknownUser
 from ..message import Message
 from .config import AgentConfig
 from .context import (
@@ -25,9 +27,16 @@ from .context import (
     render_context_system_prompt,
 )
 from .llm import OpenAICompatibleClient
+from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
 
 logger = logging.getLogger('diskit.agent')
+
+
+def _is_not_friend_error(exc: BaseException) -> bool:
+    """Whether an API error means the recipient is not a friend / unreachable."""
+    return (isinstance(exc, (CannotSendToUser, UnknownUser))
+            or getattr(exc, 'code', None) in (50007, 10013))
 
 
 def _message_timestamp(message: Any) -> datetime | None:
@@ -79,12 +88,230 @@ class ResponseAgent:
             base_url=config.base_url,
             timeout=config.request_timeout,
         )
-        self.context_store = context_store or ContextStore(
-            config.data_dir or default_data_dir())
+        data_dir = config.data_dir or default_data_dir()
+        self.context_store = context_store or ContextStore(data_dir)
+        self.reservations = ReservationStore(data_dir)
+        self.reservation_store = self.reservations
         channel_ids = getattr(config, 'channel_ids', None) or [config.channel_id]
         self.channel_ids: set[str] = {str(c) for c in channel_ids if str(c)}
         self._self_id: str | None = None
         self._session = None
+        self._monitored_users: set[str] = set()
+        self._channel_users: dict[str, set[str]] = {}
+        self._friend_requested: set[str] = set()
+
+    # ---- monitored targets, friendship and reservations ---------------
+
+    def _track_user(self, channel_id: str, user_id: str | None) -> None:
+        if not user_id:
+            return
+        user_id = str(user_id)
+        if self._self_id is not None and user_id == str(self._self_id):
+            return
+        channel_id = str(channel_id)
+        if channel_id not in self.channel_ids:
+            return
+        self._channel_users.setdefault(channel_id, set()).add(user_id)
+        self._monitored_users.add(user_id)
+
+    def _track_channel(self, channel_id: str, channel: Any) -> None:
+        if str(channel_id) not in self.channel_ids or channel is None:
+            return
+        for user_id in getattr(channel, 'recipient_ids', None) or []:
+            self._track_user(str(channel_id), str(user_id))
+        for user in getattr(channel, 'recipients', None) or []:
+            self._track_user(str(channel_id), str(getattr(user, 'id', '') or ''))
+
+    def _is_monitored_user(self, user_id: str | None) -> bool:
+        if user_id is None:
+            return False
+        user_id = str(user_id)
+        if not user_id or user_id in ('', 'None'):
+            return False
+        return user_id in self._monitored_users
+
+    def _track_monitored_message(self, message: Message) -> None:
+        author = getattr(message, 'author', None)
+        if author is not None:
+            self._track_user(str(message.channel_id), str(getattr(author, 'id', '')))
+
+    async def _check_friend(self, user_id: str) -> bool | None:
+        """True/False from Client.is_friend, None when undetectable."""
+        checker = getattr(self.client, 'is_friend', None)
+        if checker is None:
+            checker = getattr(self.client, 'check_friend', None)
+        if checker is None:
+            return None
+        try:
+            return bool(await checker(user_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('failed to check friendship with %s', user_id, exc_info=True)
+            return None
+
+    async def _request_friend(self, user_id: str, *, force: bool = False) -> bool:
+        """Sends a friend request only for monitored users, avoiding repeats."""
+        if not self._is_monitored_user(user_id):
+            return False
+        user_id = str(user_id)
+        if not force and user_id in self._friend_requested:
+            return False
+        add_friend = getattr(self.client, 'add_friend', None)
+        if add_friend is None:
+            return False
+        self._friend_requested.add(user_id)
+        try:
+            await add_friend(user_id)
+        except asyncio.CancelledError:
+            self._friend_requested.discard(user_id)
+            raise
+        except Exception:
+            self._friend_requested.discard(user_id)
+            logger.warning('failed to send friend request to %s', user_id, exc_info=True)
+            return False
+        logger.info('sent friend request to monitored user %s', user_id)
+        return True
+
+    async def _reserve_and_request(self, message: Message, content: str, *,
+                                   reason: str = 'not_friend') -> dict | None:
+        if not content or not content.strip():
+            return None
+        channel_id = str(message.channel_id)
+        if channel_id not in self.channel_ids:
+            return None
+        self._track_monitored_message(message)
+        author = getattr(message, 'author', None)
+        user_id = str(getattr(author, 'id', '') or '')
+        record = self.reservations.add(
+            channel_id, user_id, content,
+            reply_to_message_id=str(getattr(message, 'id', '') or '') or None,
+            reason=reason,
+        )
+        logger.info('reserved reply for channel %s user %s (%s)',
+                    channel_id, user_id, reason)
+        if user_id:
+            await self._request_friend(user_id)
+        return record
+
+    async def _deliver_reservations(self, *, user_id: str | None = None,
+                                    channel_id: str | None = None) -> int:
+        """Sends reserved replies now that the user is a friend again."""
+        records = self.reservations.all()
+        delivered = 0
+        for record in records:
+            rec_channel = str(record.get('channel_id'))
+            rec_user = str(record.get('user_id'))
+            if rec_channel not in self.channel_ids:
+                continue
+            if user_id is not None and rec_user != str(user_id):
+                continue
+            if channel_id is not None and rec_channel != str(channel_id):
+                continue
+            # The reservation itself is scoped to a monitored channel.
+            self._track_user(rec_channel, rec_user)
+            if not self._is_monitored_user(rec_user):
+                continue
+            content = str(record.get('content') or '')
+            if not content.strip():
+                self.reservations.remove(str(record.get('id')))
+                continue
+            try:
+                chunks = self._split(content)
+                for index, chunk in enumerate(chunks):
+                    kwargs: dict[str, Any] = {}
+                    reply_to = record.get('reply_to_message_id')
+                    if index == 0 and reply_to:
+                        kwargs['reply_to'] = reply_to
+                        kwargs['mention_author'] = self.config.mention_author
+                    await self.client.send_message(rec_channel, chunk, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _is_not_friend_error(exc):
+                    logger.info('reservation for %s/%s still blocked by non-friend',
+                                rec_channel, rec_user)
+                    await self._request_friend(rec_user)
+                else:
+                    logger.warning('failed to deliver reservation %s',
+                                   record.get('id'), exc_info=True)
+                continue
+            self.reservations.remove(str(record.get('id')))
+            delivered += 1
+            logger.info('delivered reserved reply for channel %s user %s',
+                        rec_channel, rec_user)
+        return delivered
+
+    async def _handle_relationship_event(self, event: Any) -> None:
+        data = event.data if isinstance(event.data, dict) else {}
+        relationship = event.relationship
+        user_id = None
+        if relationship is not None:
+            user_id = getattr(relationship, 'id', None)
+        if not user_id:
+            user_id = data.get('id') or data.get('user_id')
+        if not user_id:
+            return
+        user_id = str(user_id)
+        # Only monitored channels' peers trigger friend requests / delivery.
+        if not self._is_monitored_user(user_id):
+            # A stored reservation already proves this is a monitored talk.
+            for record in self.reservations.all():
+                rec_channel = str(record.get('channel_id'))
+                if (str(record.get('user_id')) == user_id
+                        and rec_channel in self.channel_ids):
+                    self._track_user(rec_channel, user_id)
+                    break
+        if not self._is_monitored_user(user_id):
+            return
+        if event.name == 'RELATIONSHIP_REMOVE':
+            self._friend_requested.discard(user_id)
+            await self._request_friend(user_id)
+            return
+        rel_type = getattr(relationship, 'type', None)
+        if rel_type is None:
+            rel_type = data.get('type')
+        if rel_type == int(RelationshipType.FRIEND):
+            self._friend_requested.discard(user_id)
+            await self._deliver_reservations(user_id=user_id)
+        elif rel_type == int(RelationshipType.INCOMING_REQUEST):
+            await self._request_friend(user_id, force=True)
+        elif rel_type == int(RelationshipType.OUTGOING_REQUEST):
+            self._friend_requested.add(user_id)
+
+    async def _sync_ready(self, ready: Any) -> None:
+        """Loads monitored channel recipients and delivers friend reservations."""
+        if ready is None:
+            return
+        get_channel = getattr(ready, 'get_channel', None)
+        if callable(get_channel):
+            for channel_id in self.channel_ids:
+                channel = get_channel(channel_id)
+                if channel is not None:
+                    self._track_channel(channel_id, channel)
+        for channel in getattr(ready, 'private_channels', None) or []:
+            channel_id = str(getattr(channel, 'id', '') or '')
+            if channel_id in self.channel_ids:
+                self._track_channel(channel_id, channel)
+        friend_ids: set[str] = set()
+        for relationship in getattr(ready, 'relationships', None) or []:
+            try:
+                if getattr(relationship, 'is_friend', False):
+                    friend_ids.add(str(relationship.id))
+            except Exception:
+                continue
+        for user_id in list(friend_ids):
+            if self._is_monitored_user(user_id):
+                await self._deliver_reservations(user_id=user_id)
+        # If reservations exist for a monitored user who is not a friend yet,
+        # request friendship on startup as well.
+        for record in self.reservations.all():
+            rec_channel = str(record.get('channel_id'))
+            rec_user = str(record.get('user_id'))
+            if rec_channel in self.channel_ids and rec_user:
+                self._track_user(rec_channel, rec_user)
+                if rec_user not in friend_ids:
+                    await self._request_friend(rec_user)
 
     # ---- filtering ----------------------------------------------------
 
@@ -305,6 +532,19 @@ class ResponseAgent:
         limit = self.config.max_message_length
         return [text[i:i + limit] for i in range(0, len(text), limit)]
 
+    async def _generate_text(self, messages: list[dict[str, Any]]) -> str:
+        """Generates a full visible answer (used when delivery is reserved)."""
+        if self.config.stream:
+            content = ''
+            thought_filter = ThoughtFilter()
+            async for token in self.llm.stream(messages, **self._llm_options()):
+                if token:
+                    content += thought_filter.feed(token)
+            content += thought_filter.flush()
+            return content.strip()
+        answer = await self.llm.complete(messages, **self._llm_options())
+        return strip_thoughts(answer).strip()
+
     async def _send_answer(self, target: Message, answer: str) -> Message | None:
         answer = strip_thoughts(answer).strip()
         if not answer:
@@ -393,6 +633,7 @@ class ResponseAgent:
         """
         if not self._matches(message, self_id):
             return None
+        self._track_monitored_message(message)
 
         await self._send_typing(message.channel_id)
         typing_task = asyncio.create_task(self._typing_keepalive(message.channel_id))
@@ -441,10 +682,38 @@ class ResponseAgent:
                 turns = self._build_turns(turn_history, message, effective_self_id)
 
             messages = self._build_messages(message, context=context, turns=turns)
+            friend_ok = await self._check_friend(peer_id)
+
+            if friend_ok is False:
+                await self._request_friend(peer_id)
+                # Cannot send to a non-friend: generate the reply now and
+                # keep it in the reservation queue until friendship exists.
+                text = await self._generate_text(messages)
+                if text:
+                    await self._reserve_and_request(message, text, reason='not_friend')
+                return None
+
+            if friend_ok is True:
+                await self._deliver_reservations(user_id=peer_id, channel_id=channel_id)
+
             if self.config.stream:
-                return await self._respond_stream(message, messages)
+                try:
+                    return await self._respond_stream(message, messages)
+                except Exception as exc:
+                    if _is_not_friend_error(exc):
+                        text = await self._generate_text(messages)
+                        await self._reserve_and_request(message, text, reason='send_failed')
+                        return None
+                    raise
             answer = await self.llm.complete(messages, **self._llm_options())
-            return await self._send_answer(message, answer)
+            try:
+                return await self._send_answer(message, answer)
+            except Exception as exc:
+                if _is_not_friend_error(exc):
+                    await self._reserve_and_request(
+                        message, strip_thoughts(answer).strip(), reason='send_failed')
+                    return None
+                raise
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -482,12 +751,17 @@ class ResponseAgent:
         logger.info('watching DM channels %s as %s (stream=%s, model=%s)',
                     sorted(self.channel_ids), self._self_id, self.config.stream,
                     self.config.model)
+        await self._sync_ready(ready)
 
         queue: asyncio.Queue[Message | None] = asyncio.Queue()
         worker = asyncio.create_task(self._worker(queue), name='response-agent-worker')
         cancelled = False
         try:
             async for event in session:
+                if event.name in ('RELATIONSHIP_ADD', 'RELATIONSHIP_UPDATE',
+                                  'RELATIONSHIP_REMOVE'):
+                    await self._handle_relationship_event(event)
+                    continue
                 if event.name != 'MESSAGE_CREATE' or event.message is None:
                     continue
                 message = event.message

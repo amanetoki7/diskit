@@ -21,6 +21,7 @@ from .context import (
     render_context_system_prompt,
 )
 from .llm import LLMError, OpenAICompatibleClient
+from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     'ContextStore',
     'LLMError',
     'OpenAICompatibleClient',
+    'ReservationStore',
     'ResponseAgent',
     'ThoughtFilter',
     'build_config',

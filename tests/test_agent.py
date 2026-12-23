@@ -417,6 +417,8 @@ def test_agent_config_with_real_client_posts_reply(tmp_path):
             return httpx.Response(200, json={'message_send_cooldown_ms': 0})
         if request.method == 'GET' and request.url.path.endswith('/messages'):
             return httpx.Response(200, json=[])
+        if request.method == 'GET' and request.url.path.endswith('/profile'):
+            return httpx.Response(200, json={'user': {'id': '2', 'username': 'someone'}})
         body = json.loads(request.content)
         seen_bodies.append(body)
         return httpx.Response(200, json={
@@ -441,8 +443,10 @@ def test_agent_config_with_real_client_posts_reply(tmp_path):
     finally:
         run(client.close())
     assert events[0][0] == 'POST' and events[0][1].endswith('/channels/123/typing')
-    assert events[1][0] == 'GET'
-    assert events[2][0] == 'llm' and events[3][0] == 'llm'
+    assert events[1][0] == 'GET' and events[1][1].endswith('/messages')
+    assert events[2][0] == 'llm'
+    assert events[3][0] == 'GET' and events[3][1].endswith('/profile')
+    assert events[4][0] == 'llm'
     assert seen_bodies[0]['content'] == 'answer'
     assert seen_bodies[0]['message_reference'] == {'channel_id': '123', 'message_id': '10'}
 
@@ -638,6 +642,160 @@ def test_agent_next_message_uses_saved_context_and_last_day_turns(tmp_path):
     ]
     assert len(discord.history_calls) == 1
     assert discord.history_calls[0]['limit'] == 100
+
+
+def test_client_is_friend_detects_404_code_10013_flag():
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path.endswith('/profile'):
+            return httpx.Response(404, json={'message': 'Unknown User', 'code': 10013})
+        return httpx.Response(200, json={})
+
+    client = Client('ja', token='t', transport=httpx.MockTransport(handler))
+    try:
+        assert run(client.is_friend('2')) is False
+    finally:
+        run(client.close())
+    assert calls[0][0] == 'GET'
+    assert calls[0][1] == '/api/v9/users/2/profile'
+    assert calls[0][2] == {'with_mutual_guilds': 'false',
+                           'with_mutual_friends': 'false',
+                           'with_mutual_friends_count': 'false'}
+
+    def visible_handler(request):
+        return httpx.Response(200, json={'user': {'id': '2', 'username': 'ok'}})
+
+    client = Client('ja', token='t', transport=httpx.MockTransport(visible_handler))
+    try:
+        assert run(client.is_friend('2')) is True
+    finally:
+        run(client.close())
+
+
+class FriendshipFakeClient(FakeClient):
+    def __init__(self, *, friend=False, fail_send=False, events=None):
+        super().__init__(events=events)
+        self.friend = friend
+        self.fail_send = fail_send
+        self.friend_checks = []
+        self.friend_requests = []
+
+    async def is_friend(self, user_id):
+        self.friend_checks.append(user_id)
+        return self.friend
+
+    async def add_friend(self, user_id):
+        self.friend_requests.append(user_id)
+
+    async def send_message(self, channel_id, content=None, **kwargs):
+        if self.fail_send:
+            from diskit.errors import CannotSendToUser
+            raise CannotSendToUser('not friends', code=50007)
+        return await super().send_message(channel_id, content, **kwargs)
+
+
+def test_agent_non_friend_reserves_reply_and_requests_friend(tmp_path):
+    from diskit.agent import ReservationStore
+
+    llm = ContextLLM('{"unused": true}', reply='<thought>plan</thought>Hello')
+    discord = FriendshipFakeClient(friend=False)
+    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60,
+                         data_dir=str(tmp_path))
+    agent = ResponseAgent(discord, config, llm=llm)
+    target = make_target(message_id='10', author_id='2')
+
+    sent = run(agent.handle_message(target, self_id='1'))
+    assert sent is None
+    assert discord.sent == [] and discord.typings == ['123']
+    assert discord.friend_requests == ['2']
+    records = ReservationStore(tmp_path).all()
+    assert records == [{
+        'id': records[0]['id'],
+        'channel_id': '123',
+        'user_id': '2',
+        'reply_to_message_id': '10',
+        'content': 'Hello',
+        'reason': 'not_friend',
+        'created_at': records[0]['created_at'],
+    }]
+
+    # A second message does not spam another request while the first is
+    # still pending, and adds another reservation.
+    run(agent.handle_message(make_target(message_id='11', author_id='2'), self_id='1'))
+    assert discord.friend_requests == ['2']
+    assert len(ReservationStore(tmp_path).all()) == 2
+
+
+def test_agent_send_failure_due_to_non_friend_is_reserved(tmp_path):
+    from diskit.agent import ReservationStore
+
+    llm = ContextLLM('{"unused": true}', reply='Visible answer')
+    discord = FriendshipFakeClient(friend=True, fail_send=True)
+    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60,
+                         data_dir=str(tmp_path))
+    agent = ResponseAgent(discord, config, llm=llm)
+    sent = run(agent.handle_message(make_target(message_id='10', author_id='2'), self_id='1'))
+    assert sent is None
+    assert discord.sent == [] and discord.friend_requests == ['2']
+    assert ReservationStore(tmp_path).all()[0]['content'] == 'Visible answer'
+
+
+def test_agent_stream_non_friend_reserves_full_answer(tmp_path):
+    from diskit.agent import ReservationStore
+
+    llm = ContextLLM('{"unused": true}')
+    llm.stream = lambda messages, **kwargs: _async_tokens(
+        ['<thought>hmm</thought>', 'Stream', 'ed'])
+    discord = FriendshipFakeClient(friend=False)
+    config = AgentConfig(channel_id='123', api_key='k', stream=True,
+                         edit_interval=0.0, typing_interval=60,
+                         data_dir=str(tmp_path))
+    agent = ResponseAgent(discord, config, llm=llm)
+    sent = run(agent.handle_message(make_target(message_id='10', author_id='2'), self_id='1'))
+    assert sent is None and discord.sent == [] and discord.edits == []
+    assert ReservationStore(tmp_path).all()[0]['content'] == 'Streamed'
+
+
+async def _async_tokens(tokens):
+    for token in tokens:
+        yield token
+        await asyncio.sleep(0)
+
+
+def test_monitored_relationship_events_request_friend_and_deliver_reservations(tmp_path):
+    from types import SimpleNamespace
+    from diskit.agent import ReservationStore
+    from diskit.gateway import GatewayEvent
+
+    store = ReservationStore(tmp_path)
+    store.add('123', '2', 'queued reply', reply_to_message_id='10', reason='not_friend')
+    discord = FriendshipFakeClient(friend=True)
+    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60,
+                         data_dir=str(tmp_path))
+    agent = ResponseAgent(discord, config, llm=FakeLLM())
+    agent._track_user('123', '2')
+
+    delivered_event = GatewayEvent(
+        'RELATIONSHIP_ADD', {'id': '2', 'type': 1},
+        SimpleNamespace(id='2', type=1, is_friend=True))
+    run(agent._handle_relationship_event(delivered_event))
+    assert [content for content, _, _ in discord.sent] == ['queued reply']
+    assert discord.sent[0][1]['reply_to'] == '10'
+    assert store.all() == []
+
+    removed_event = GatewayEvent(
+        'RELATIONSHIP_REMOVE', {'id': '2', 'type': 1},
+        SimpleNamespace(id='2', type=1, is_friend=False))
+    run(agent._handle_relationship_event(removed_event))
+    assert discord.friend_requests == ['2']
+
+    # An unmonitored user's relationship events do nothing.
+    agent._monitored_users.clear()
+    discord.friend_requests.clear()
+    run(agent._handle_relationship_event(removed_event))
+    assert discord.friend_requests == []
 
 
 def test_context_helpers_parse_fences_and_format_history():

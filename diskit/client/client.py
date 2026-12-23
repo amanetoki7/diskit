@@ -945,6 +945,34 @@ class Client:
         await self.post('/users/@me/relationships', json={
             'username': username, 'discriminator': discriminator or None})
 
+    async def is_friend(self, user_id: str) -> bool:
+        """
+        Whether `user_id` is currently a friend.
+
+        Discord returns ``404`` with error code ``10013`` ("Unknown User")
+        from the profile endpoint when the user is not a friend / is blocked
+        (captured in ``discord_block_unblock_reqSent.har``). That response is
+        the not-friend flag; a ``200`` profile response means the user is
+        visible as a friend.
+        """
+        data, response = await self.get(
+            f'/users/{as_id(user_id)}/profile',
+            params={
+                'with_mutual_guilds': 'false',
+                'with_mutual_friends': 'false',
+                'with_mutual_friends_count': 'false',
+            },
+            raise_exception=False,
+        )
+        if (response.status_code == 404 and isinstance(data, dict)
+                and data.get('code') in (10013, '10013')):
+            return False
+        if response.status_code >= 400:
+            raise exception_from_response(response.status_code, data, response.headers)
+        return True
+
+    check_friend = is_friend
+
     async def add_friend(self, user_id: str) -> None:
         """
         Sends a friend request to, or accepts one from, `user_id`.

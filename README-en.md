@@ -168,6 +168,7 @@ Replies to messages in one or more DM channels through an OpenAI-compatible API.
 - Hides `<thought>...</thought>` reasoning blocks and keeps the typing indicator running while the model thinks.
 - `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the reply on the first token and edits it as tokens arrive.
 - Long answers are split at Discord's 2000-character limit.
+- Uses Discord's profile `404` / code `10013` ("Unknown User") as the not-friend flag, and also handles `50007` send failures. For monitored channels only, replies that cannot be sent are kept in `RESPONSE_AGENT_DATA_DIR/reservations.json`; friend requests are sent automatically when a monitored friend is removed or a reply is blocked, and reserved replies are delivered once friendship is restored.
 - Keeps a structured per-channel+user context JSON (`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`); set multiple channels with `DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS` or repeated `--channel-id` flags and each channel gets its own history/context. On the first message from a user in a channel it reads the last 7 days of that channel's history and asks the same LLM API to structure the person, relationship, both speaking styles and topics. On later messages it sends the system prompt + that context + the last 1 day of turns (including assistant replies) to the API. `RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` tune the windows.
 
 ```bash

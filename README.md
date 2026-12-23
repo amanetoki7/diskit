@@ -197,6 +197,7 @@ diskit exportall --include-dm false -o "all/"
 - `<thought>...</thought>` の思考ブロックは表示せず、思考中もタイピング表示を継続します。
 - `RESPONSE_AGENT_STREAM=true`（`--stream`）でストリームモード。1 トークン目で返信を送信し、以降はそのメッセージを編集してストリーミング表示にします。
 - 2000 文字を超える返答は Discord の上限で分割します。
+- Discord のプロフィール API が返す `404` / code `10013`（Unknown User）を非フレンド判定フラグとして使い、送信時の `50007` も捕捉します。監視対象チャンネルに限り、送れない返信は `RESPONSE_AGENT_DATA_DIR/reservations.json` に予約として保存し、監視対象ユーザーがフレンド解除された場合や予約発生時に自動でフレンド申請、フレンド復帰時に予約を送信します。
 - チャンネル＋ユーザーごとの構造化コンテキスト JSON（`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`）を保持します。`DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS`（カンマ・空白・改行区切り）または `--channel-id` の複数指定に対応し、チャンネルごとに履歴・コンテキストを個別管理します。初回はそのチャンネルの過去 7 日分の履歴を読み、同じ LLM API で相手のこと・関係性・お互いの口調・話題などを構造化して保存。次回以降はシステムプロンプト＋そのチャンネルのコンテキスト＋直近 1 日分のターン（アシスタントの返信を含む）を API に渡します。`RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` で日数を変更できます。
 
 ```bash
