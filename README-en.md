@@ -161,13 +161,14 @@ Threads are listed through the search endpoint a user account can use (`/channel
 
 ### DM response agent (`diskit.agent`)
 
-Replies to messages in one DM channel through an OpenAI-compatible API. It uses the OpenAI API with `gpt-6.2-sol` when `OPENAI_API_KEY` is set (even if a Google key is also present), and falls back to Google AI Studio's `gemma-4-26b-a4b-it` when only `GOOGLE_API_KEY` / `GEMINI_API_KEY` is set.
+Replies to messages in one or more DM channels through an OpenAI-compatible API. It uses the OpenAI API with `gpt-6.2-sol` when `OPENAI_API_KEY` is set (even if a Google key is also present), and falls back to Google AI Studio's `gemma-4-26b-a4b-it` when only `GOOGLE_API_KEY` / `GEMINI_API_KEY` is set.
 
 - Shows a typing indicator before calling the API and keeps refreshing it while generating.
 - Sends the answer as a reply to the incoming message.
 - Hides `<thought>...</thought>` reasoning blocks and keeps the typing indicator running while the model thinks.
 - `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the reply on the first token and edits it as tokens arrive.
 - Long answers are split at Discord's 2000-character limit.
+- Keeps a structured per-channel+user context JSON (`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`); set multiple channels with `DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS` or repeated `--channel-id` flags and each channel gets its own history/context. On the first message from a user in a channel it reads the last 7 days of that channel's history and asks the same LLM API to structure the person, relationship, both speaking styles and topics. On later messages it sends the system prompt + that context + the last 1 day of turns (including assistant replies) to the API. `RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` tune the windows.
 
 ```bash
 export DISCORD_TOKEN='...'
@@ -177,7 +178,7 @@ python -m diskit.agent --stream
 # or: diskit-response-agent --channel-id DM_CHANNEL_ID --api-key KEY
 ```
 
-Environment variables: `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID` (or `--channel-id`). Provider keys: `OPENAI_API_KEY` (OpenAI, default model `gpt-6.2-sol`, endpoint `https://api.openai.com/v1`) takes priority whenever set; `GOOGLE_API_KEY` / `GEMINI_API_KEY` fall back to Google AI (`gemma-4-26b-a4b-it`, `https://generativelanguage.googleapis.com/v1beta/openai`). `OPENAI_API_KEY` wins when both keys exist. Overrides: `OPENAI_BASE_URL`, `OPENAI_MODEL`, `GOOGLE_AI_BASE_URL`, `GOOGLE_AI_MODEL`, `RESPONSE_AGENT_BASE_URL`, `RESPONSE_AGENT_MODEL`, `RESPONSE_AGENT_PROVIDER` (`auto` / `openai` / `google`). Other settings: `RESPONSE_AGENT_STREAM`, `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`, `RESPONSE_AGENT_MAX_TOKENS`, `RESPONSE_AGENT_TEMPERATURE`, `RESPONSE_AGENT_TYPING_INTERVAL` (default 8 s), `RESPONSE_AGENT_EDIT_INTERVAL` (default 0.8 s).
+Environment variables: `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID` / `DISCORD_CHANNEL_IDS` (one id or comma/space/newline separated ids; or repeated `--channel-id`). Provider keys: `OPENAI_API_KEY` (OpenAI, default model `gpt-6.2-sol`, endpoint `https://api.openai.com/v1`) takes priority whenever set; `GOOGLE_API_KEY` / `GEMINI_API_KEY` fall back to Google AI (`gemma-4-26b-a4b-it`, `https://generativelanguage.googleapis.com/v1beta/openai`). `OPENAI_API_KEY` wins when both keys exist. Overrides: `OPENAI_BASE_URL`, `OPENAI_MODEL`, `GOOGLE_AI_BASE_URL`, `GOOGLE_AI_MODEL`, `RESPONSE_AGENT_BASE_URL`, `RESPONSE_AGENT_MODEL`, `RESPONSE_AGENT_PROVIDER` (`auto` / `openai` / `google`). Other settings: `RESPONSE_AGENT_STREAM`, `RESPONSE_AGENT_DATA_DIR`, `RESPONSE_AGENT_HISTORY_DAYS` (default 7), `RESPONSE_AGENT_TURN_DAYS` (default 1), `RESPONSE_AGENT_MAX_HISTORY_CHARS`, `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`, `RESPONSE_AGENT_MAX_TOKENS`, `RESPONSE_AGENT_TEMPERATURE`, `RESPONSE_AGENT_TYPING_INTERVAL` (default 8 s), `RESPONSE_AGENT_EDIT_INTERVAL` (default 0.8 s).
 
 systemd files are in [`deploy/`](deploy): install `deploy/diskit-response-agent.service` to `/etc/systemd/system/`, copy `deploy/diskit-response-agent.env.example` to `/etc/diskit-response-agent.env` (mode 600) and fill it in, then `sudo systemctl enable --now diskit-response-agent`. The unit assumes the repository and virtualenv are under `/opt/diskit` and runs as the `diskit` user.
 

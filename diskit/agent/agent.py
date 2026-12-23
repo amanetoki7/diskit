@@ -10,15 +10,41 @@ import asyncio
 import contextlib
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..client.client import Client
 from ..message import Message
 from .config import AgentConfig
+from .context import (
+    CONTEXT_SCHEMA_HINT,
+    ContextStore,
+    default_data_dir,
+    format_history,
+    parse_context_json,
+    render_context_system_prompt,
+)
 from .llm import OpenAICompatibleClient
 from .thought import ThoughtFilter, strip_thoughts
 
 logger = logging.getLogger('diskit.agent')
+
+
+def _message_timestamp(message: Any) -> datetime | None:
+    value = getattr(message, 'timestamp', None)
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _message_sort_key(message: Any) -> tuple[float, int]:
+    timestamp = _message_timestamp(message)
+    when = timestamp.timestamp() if timestamp is not None else 0.0
+    raw_id = str(getattr(message, 'id', '') or '')
+    ident = int(raw_id) if raw_id.isdigit() else 0
+    return (when, ident)
 
 
 class ResponseAgent:
@@ -33,6 +59,8 @@ class ResponseAgent:
         Target channel, model, stream mode and timing settings.
     llm : :class:`OpenAICompatibleClient` | None, default=None
         Optional custom client; one is created from `config` when omitted.
+    context_store : :class:`ContextStore` | None, default=None
+        Optional store override; defaults to a store under ``config.data_dir``.
     """
 
     def __init__(
@@ -40,6 +68,7 @@ class ResponseAgent:
         client: Client,
         config: AgentConfig,
         llm: OpenAICompatibleClient | None = None,
+        context_store: ContextStore | None = None,
     ) -> None:
         self.client = client
         self.config = config
@@ -50,13 +79,17 @@ class ResponseAgent:
             base_url=config.base_url,
             timeout=config.request_timeout,
         )
+        self.context_store = context_store or ContextStore(
+            config.data_dir or default_data_dir())
+        channel_ids = getattr(config, 'channel_ids', None) or [config.channel_id]
+        self.channel_ids: set[str] = {str(c) for c in channel_ids if str(c)}
         self._self_id: str | None = None
         self._session = None
 
     # ---- filtering ----------------------------------------------------
 
     def _matches(self, message: Message, self_id: str | None = None) -> bool:
-        if str(message.channel_id) != str(self.config.channel_id):
+        if str(message.channel_id) not in self.channel_ids:
             return False
         author = message.author
         if author is None:
@@ -93,11 +126,161 @@ class ResponseAgent:
 
     # ---- message generation -------------------------------------------
 
-    def _build_messages(self, message: Message) -> list[dict[str, Any]]:
+    # ---- per-user context and recent turns ----------------------------
+
+    async def _fetch_history(
+        self,
+        channel_id: str,
+        days: float,
+        now: datetime,
+    ) -> list[Message] | None:
+        """
+        Reads channel history back to ``now - days`` (oldest first).
+
+        Returns None when the client has no ``get_messages`` method (older
+        minimal fakes); on HTTP errors it logs and returns an empty list so
+        the current message still gets a reply.
+        """
+        getter = getattr(self.client, 'get_messages', None)
+        if getter is None:
+            return None
+        cutoff = now - timedelta(days=max(0.0, float(days)))
+        messages: list[Message] = []
+        seen: set[str] = set()
+        try:
+            page = await getter(channel_id, 100)
+            pages = 0
+            while page and pages < 100:
+                pages += 1
+                page_has_older = False
+                for item in page:
+                    message_id = str(getattr(item, 'id', ''))
+                    timestamp = _message_timestamp(item)
+                    if timestamp is not None and timestamp < cutoff:
+                        page_has_older = True
+                        continue
+                    if message_id and message_id in seen:
+                        continue
+                    if message_id:
+                        seen.add(message_id)
+                    messages.append(item)
+                if page_has_older:
+                    break
+                next_page = getattr(page, 'next', None)
+                if next_page is None:
+                    break
+                page = await next_page()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('failed to read history for channel %s', channel_id, exc_info=True)
+            return []
+        messages.sort(key=_message_sort_key)
+        return messages
+
+    @staticmethod
+    def _with_target(history: list[Message], target: Message) -> list[Message]:
+        target_id = str(getattr(target, 'id', ''))
+        if any(str(getattr(item, 'id', '')) == target_id for item in history):
+            return list(history)
+        result = list(history)
+        result.append(target)
+        result.sort(key=_message_sort_key)
+        return result
+
+    @staticmethod
+    def _within_days(history: list[Message], days: float, now: datetime) -> list[Message]:
+        cutoff = now - timedelta(days=max(0.0, float(days)))
+        selected: list[Message] = []
+        for item in history:
+            timestamp = _message_timestamp(item)
+            if timestamp is None or timestamp >= cutoff:
+                selected.append(item)
+        return selected
+
+    @staticmethod
+    def _content_text(message: Any) -> str:
+        content = getattr(message, 'content', '') or ''
+        attachments = getattr(message, 'attachments', None) or []
+        if attachments:
+            names = [getattr(a, 'filename', str(a)) for a in attachments]
+            suffix = ' '.join(f'[attachment:{n}]' for n in names)
+            content = f'{content} {suffix}'.strip()
+        return content
+
+    def _build_turns(
+        self,
+        history: list[Message],
+        target: Message,
+        self_id: str | None,
+    ) -> list[dict[str, str]]:
+        turns: list[dict[str, str]] = []
+        for item in history:
+            author = getattr(item, 'author', None)
+            if author is None or getattr(item, 'is_system', False):
+                continue
+            content = self._content_text(item)
+            if not content:
+                continue
+            role = ('assistant' if self_id is not None
+                    and str(getattr(author, 'id', '')) == str(self_id) else 'user')
+            turns.append({'role': role, 'content': content})
+        if not any(getattr(item, 'id', None) == getattr(target, 'id', None)
+                   for item in history):
+            turns.append({'role': 'user', 'content': self._content_text(target)})
+        if not turns:
+            turns.append({'role': 'user', 'content': self._content_text(target)})
+        return turns
+
+    async def _initialize_context(
+        self,
+        message: Message,
+        history: list[Message],
+        peer_id: str,
+        self_id: str | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        formatted = format_history(
+            history, self_id, max_chars=self.config.max_history_chars)
+        if not formatted:
+            formatted = format_history([message], self_id) or (
+                f'user: {self._content_text(message)}')
+        system = (
+            'You maintain a persistent memory profile for a Discord DM assistant. '
+            'Read the chat history and return ONLY a valid JSON object with these keys: '
+            f'{CONTEXT_SCHEMA_HINT}. Summarize facts about the other person, the '
+            'relationship, both people\'s speaking style/tone, recurring topics and '
+            'important facts. Do not invent details; write values in the language '
+            'used in the conversation.'
+        )
+        user = (
+            f'Other user Discord id: {peer_id}\n'
+            f'Chat history from the last {self.config.history_days:g} days '
+            f'(oldest first):\n{formatted}\n\n'
+            'Return only the JSON object.'
+        )
+        raw = await self.llm.complete(
+            [{'role': 'system', 'content': system},
+             {'role': 'user', 'content': user}],
+            **self._llm_options(),
+        )
+        text = strip_thoughts(raw).strip() if isinstance(raw, str) else ''
+        return parse_context_json(text)
+
+    def _build_messages(
+        self,
+        message: Message,
+        *,
+        context: dict[str, Any] | None = None,
+        turns: list[dict[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        if self.config.system_prompt:
-            messages.append({'role': 'system', 'content': self.config.system_prompt})
-        messages.append({'role': 'user', 'content': message.content or ''})
+        system = render_context_system_prompt(self.config.system_prompt, context)
+        if system:
+            messages.append({'role': 'system', 'content': system})
+        if turns is None:
+            turns = [{'role': 'user', 'content': message.content or ''}]
+        messages.extend(turns)
         return messages
 
     def _llm_options(self) -> dict[str, Any]:
@@ -214,7 +397,50 @@ class ResponseAgent:
         await self._send_typing(message.channel_id)
         typing_task = asyncio.create_task(self._typing_keepalive(message.channel_id))
         try:
-            messages = self._build_messages(message)
+            effective_self_id = self_id or self._self_id
+            channel_id = str(message.channel_id)
+            peer_id = (str(message.author.id) if message.author is not None
+                       else channel_id)
+            now = datetime.now(timezone.utc)
+            has_history = getattr(self.client, 'get_messages', None) is not None
+            # Context is scoped to both the DM channel and its peer, so each
+            # configured DISCORD_CHANNEL_ID keeps its own memory.
+            context = self.context_store.load_for(channel_id, peer_id)
+            history: list[Message] | None = None
+
+            if context is None and has_history:
+                history = await self._fetch_history(
+                    message.channel_id, self.config.history_days, now) or []
+                history = self._with_target(history, message)
+                try:
+                    context = await self._initialize_context(
+                        message, history, peer_id, effective_self_id, now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception('failed to build user context for %s', peer_id)
+                    context = None
+                if context is not None:
+                    try:
+                        self.context_store.save_for(
+                            channel_id, peer_id, context, now=now)
+                    except OSError:
+                        logger.warning('failed to save user context for %s/%s',
+                                       channel_id, peer_id, exc_info=True)
+
+            turns: list[dict[str, str]] | None = None
+            if has_history:
+                if (history is not None
+                        and self.config.turn_days <= self.config.history_days):
+                    turn_history = self._within_days(
+                        history, self.config.turn_days, now)
+                else:
+                    turn_history = await self._fetch_history(
+                        message.channel_id, self.config.turn_days, now)
+                turn_history = self._with_target(turn_history or [], message)
+                turns = self._build_turns(turn_history, message, effective_self_id)
+
+            messages = self._build_messages(message, context=context, turns=turns)
             if self.config.stream:
                 return await self._respond_stream(message, messages)
             answer = await self.llm.complete(messages, **self._llm_options())
@@ -253,8 +479,8 @@ class ResponseAgent:
         ready = getattr(session, 'ready', None)
         if ready is not None and getattr(ready, 'user', None) is not None:
             self._self_id = str(ready.user.id)
-        logger.info('watching DM channel %s as %s (stream=%s, model=%s)',
-                    self.config.channel_id, self._self_id, self.config.stream,
+        logger.info('watching DM channels %s as %s (stream=%s, model=%s)',
+                    sorted(self.channel_ids), self._self_id, self.config.stream,
                     self.config.model)
 
         queue: asyncio.Queue[Message | None] = asyncio.Queue()

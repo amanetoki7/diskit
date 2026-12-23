@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+
+from .context import default_data_dir
 
 #: Google AI Studio's OpenAI-compatible endpoint.
 DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
@@ -64,6 +67,34 @@ def _env(env: Mapping[str, str], *names: str, default: Any = None) -> Any:
     return default
 
 
+def parse_channel_ids(value: Any) -> list[str]:
+    """
+    Parses one or more channel ids.
+
+    Accepts a comma/semicolon/whitespace separated string (as in
+    ``DISCORD_CHANNEL_ID=111,222``), a list/tuple (including repeated CLI
+    flags), or nested lists of those.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    result: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, (list, tuple, set)):
+            pieces = parse_channel_ids(item)
+        else:
+            pieces = [part.strip().strip('"\'') for part in re.split(r'[,;\s]+', str(item))]
+        for piece in pieces:
+            if piece and piece not in result:
+                result.append(piece)
+    return result
+
+
 def _normalize_provider(value: str | None) -> str | None:
     if value is None:
         return None
@@ -109,7 +140,11 @@ class AgentConfig:
     Attributes
     ----------
     channel_id : :class:`str`
-        The DM channel to watch and reply in.
+        The first configured DM channel; kept for single-channel callers.
+    channel_ids : list[:class:`str`]
+        All DM channels to watch. Supply multiple ids via
+        ``DISCORD_CHANNEL_ID=111,222`` (also whitespace/newline separated),
+        ``DISCORD_CHANNEL_IDS``, or repeated ``--channel-id`` flags.
     api_key : :class:`str`
         Key for the selected OpenAI-compatible provider.
     model : :class:`str`
@@ -146,15 +181,25 @@ class AgentConfig:
         Optional proxy forwarded to :class:`diskit.Client`.
     error_reply : :class:`str` | None
         Optional text sent as a reply when generation fails.
+    data_dir : :class:`str`
+        Directory where per-user context JSON files are stored
+        (``RESPONSE_AGENT_DATA_DIR`` / ``--data-dir``).
+    history_days : :class:`float`, default=7
+        How many days of history are summarized when first meeting a user.
+    turn_days : :class:`float`, default=1
+        How many days of conversation turns are sent with every request.
+    max_history_chars : :class:`int`, default=40000
+        Maximum characters of history included in the summary prompt.
     max_message_length : :class:`int`, default=2000
         Discord's per-message limit; long answers continue in more messages.
     """
 
-    channel_id: str
-    api_key: str
+    channel_id: str = ''
+    api_key: str = ''
     model: str | None = None
     base_url: str | None = None
     provider: str = 'google'
+    channel_ids: list[str] | None = None
     stream: bool = False
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     max_tokens: int | None = None
@@ -168,16 +213,30 @@ class AgentConfig:
     timezone: str = 'UTC'
     proxy: str | None = None
     error_reply: str | None = None
+    data_dir: str | None = None
+    history_days: float = 7.0
+    turn_days: float = 1.0
+    max_history_chars: int = 40_000
     max_message_length: int = MAX_MESSAGE_LENGTH
 
     def __post_init__(self) -> None:
-        self.channel_id = str(self.channel_id)
+        raw_ids = self.channel_ids if self.channel_ids is not None else self.channel_id
+        parsed_ids = parse_channel_ids(raw_ids)
+        if not parsed_ids:
+            raise ValueError('At least one Discord channel id is required.')
+        self.channel_ids = parsed_ids
+        self.channel_id = parsed_ids[0]
         self.provider = (_normalize_provider(self.provider) or 'google')
         self.api_key = str(self.api_key).strip()
         self.model = self.model or (
             DEFAULT_OPENAI_MODEL if self.provider == 'openai' else DEFAULT_GOOGLE_MODEL)
         self.base_url = self.base_url or (
             DEFAULT_OPENAI_BASE_URL if self.provider == 'openai' else DEFAULT_GOOGLE_BASE_URL)
+        if not self.data_dir:
+            self.data_dir = default_data_dir()
+        self.history_days = max(0.0, float(self.history_days))
+        self.turn_days = max(0.0, float(self.turn_days))
+        self.max_history_chars = max(500, int(self.max_history_chars))
         self.max_message_length = max(1, min(int(self.max_message_length), MAX_MESSAGE_LENGTH))
         self.typing_interval = max(0.01, float(self.typing_interval))
         self.edit_interval = max(0.0, float(self.edit_interval))
@@ -301,10 +360,10 @@ def build_config(
                     '(OpenAI when OPENAI_API_KEY is set, otherwise Google AI '
                     'gemma-4-26b-a4b-it).',
     )
-    parser.add_argument('--channel-id', default=_env(source, 'DISCORD_CHANNEL_ID',
-                                                     'RESPONSE_AGENT_CHANNEL_ID',
-                                                     'TARGET_CHANNEL_ID'),
-                        help='DM channel id to watch (default: DISCORD_CHANNEL_ID)')
+    parser.add_argument('--channel-id', '--channel-ids', dest='channel_ids',
+                        action='append', nargs='+', metavar='ID',
+                        help='DM channel id(s) to watch; repeat the flag or separate '
+                             'with commas/spaces (default: DISCORD_CHANNEL_ID)')
     parser.add_argument('--api-key', default=None,
                         help='API key; defaults to OPENAI_API_KEY (or GOOGLE_API_KEY / '
                              'GEMINI_API_KEY when OpenAI is unavailable)')
@@ -347,6 +406,19 @@ def build_config(
     parser.add_argument('--proxy', default=_env(source, 'DISCORD_PROXY', 'RESPONSE_AGENT_PROXY'))
     parser.add_argument('--error-reply', default=_env(source, 'RESPONSE_AGENT_ERROR_REPLY'),
                         help='optional reply text when generation fails')
+    parser.add_argument('--data-dir', default=_env(source, 'RESPONSE_AGENT_DATA_DIR'),
+                        help='directory for per-user context JSON files '
+                             '(default: RESPONSE_AGENT_DATA_DIR or XDG data dir)')
+    parser.add_argument('--history-days', type=float,
+                        default=float(_env(source, 'RESPONSE_AGENT_HISTORY_DAYS', default=7.0)),
+                        help='days of history summarized on first meeting a user (default: 7)')
+    parser.add_argument('--turn-days', type=float,
+                        default=float(_env(source, 'RESPONSE_AGENT_TURN_DAYS', default=1.0)),
+                        help='days of turns sent with each request (default: 1)')
+    parser.add_argument('--max-history-chars', type=int,
+                        default=int(_env(source, 'RESPONSE_AGENT_MAX_HISTORY_CHARS',
+                                         default=40_000)),
+                        help='maximum history characters in the summary prompt')
     mention_env = _env(source, 'RESPONSE_AGENT_MENTION_AUTHOR')
     parser.add_argument('--mention-author', dest='mention_author', action='store_true', default=None,
                         help='ping the author in the reply (default: true)')
@@ -358,9 +430,18 @@ def build_config(
 
     args = parser.parse_args(argv)
 
-    channel_id = _clean_env(args.channel_id)
-    if not channel_id:
-        parser.error('channel id is required: set DISCORD_CHANNEL_ID or pass --channel-id')
+    env_channel_values: list[Any] = []
+    for env_name in ('DISCORD_CHANNEL_ID', 'DISCORD_CHANNEL_IDS',
+                     'RESPONSE_AGENT_CHANNEL_ID', 'RESPONSE_AGENT_CHANNEL_IDS',
+                     'TARGET_CHANNEL_ID'):
+        raw_value = source.get(env_name)
+        if raw_value is not None and str(raw_value).strip() != '':
+            env_channel_values.append(raw_value)
+    channel_ids = (parse_channel_ids(args.channel_ids)
+                   if args.channel_ids else parse_channel_ids(env_channel_values))
+    if not channel_ids:
+        parser.error('channel id is required: set DISCORD_CHANNEL_ID '
+                     '(comma/space separated for multiple channels) or pass --channel-id')
 
     try:
         provider, api_key, base_url, model = _resolve_provider_and_credentials(args, source)
@@ -378,7 +459,8 @@ def build_config(
         system_prompt = Path(args.system_prompt_file).read_text(encoding='utf-8')
 
     return AgentConfig(
-        channel_id=str(channel_id),
+        channel_id=channel_ids[0],
+        channel_ids=channel_ids,
         api_key=str(api_key),
         model=str(model),
         base_url=str(base_url),
@@ -396,4 +478,8 @@ def build_config(
         timezone=str(args.timezone),
         proxy=args.proxy or None,
         error_reply=args.error_reply or None,
+        data_dir=args.data_dir or default_data_dir(source),
+        history_days=float(args.history_days),
+        turn_days=float(args.turn_days),
+        max_history_chars=int(args.max_history_chars),
     )

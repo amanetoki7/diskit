@@ -10,7 +10,10 @@ User=diskit
 Group=diskit
 WorkingDirectory=/opt/diskit
 Environment=PYTHONUNBUFFERED=1
+Environment=RESPONSE_AGENT_DATA_DIR=/var/lib/diskit-response-agent
 EnvironmentFile=/etc/diskit-response-agent.env
+StateDirectory=diskit-response-agent
+StateDirectoryMode=0700
 ExecStart=/opt/diskit/.venv/bin/python -m diskit.agent
 Restart=on-failure
 RestartSec=5

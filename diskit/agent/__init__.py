@@ -11,17 +11,32 @@ The pieces are split so each can be used and tested on its own:
 """
 
 from .agent import ResponseAgent
-from .config import AgentConfig, build_config, parse_bool
+from .config import AgentConfig, build_config, parse_bool, parse_channel_ids
+from .context import (
+    CONTEXT_SCHEMA_HINT,
+    ContextStore,
+    default_data_dir,
+    format_history,
+    parse_context_json,
+    render_context_system_prompt,
+)
 from .llm import LLMError, OpenAICompatibleClient
 from .thought import ThoughtFilter, strip_thoughts
 
 __all__ = [
     'AgentConfig',
+    'CONTEXT_SCHEMA_HINT',
+    'ContextStore',
     'LLMError',
     'OpenAICompatibleClient',
     'ResponseAgent',
     'ThoughtFilter',
     'build_config',
+    'default_data_dir',
+    'format_history',
     'parse_bool',
+    'parse_channel_ids',
+    'parse_context_json',
+    'render_context_system_prompt',
     'strip_thoughts',
 ]

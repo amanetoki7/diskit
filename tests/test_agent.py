@@ -16,7 +16,7 @@ def run(coro):
 def test_build_config_defaults_to_google_ai_gemma():
     env = {'DISCORD_CHANNEL_ID': '123', 'GOOGLE_API_KEY': 'secret'}
     config = agent_config.build_config([], env=env)
-    assert config.channel_id == '123'
+    assert config.channel_id == '123' and config.channel_ids == ['123']
     assert config.api_key == 'secret'
     assert config.model == 'gemma-4-26b-a4b-it'
     assert config.base_url == (
@@ -24,12 +24,23 @@ def test_build_config_defaults_to_google_ai_gemma():
     assert config.stream is False
     assert config.max_tokens is None and config.temperature is None
 
-    env['RESPONSE_AGENT_STREAM'] = 'true'
-    env['RESPONSE_AGENT_MODEL'] = 'gemma-4-26b-a4b-it'
-    config = agent_config.build_config(['--no-stream', '--temperature', '0.2'], env=env)
+    env = {'DISCORD_CHANNEL_ID': '123, 456\n789', 'GOOGLE_API_KEY': 'secret'}
+    config = agent_config.build_config([], env=env)
+    assert config.channel_id == '123'
+    assert config.channel_ids == ['123', '456', '789']
+
+    cli = agent_config.build_config(
+        ['--channel-id', '111', '222', '--channel-id', '333,444'],
+        env={'GOOGLE_API_KEY': 'secret'})
+    assert cli.channel_ids == ['111', '222', '333', '444']
+
+    config = agent_config.build_config(['--no-stream', '--temperature', '0.2'],
+                                       env={'DISCORD_CHANNEL_ID': '123',
+                                            'GOOGLE_API_KEY': 'secret'})
     assert config.stream is False and config.temperature == 0.2
 
-    config = agent_config.build_config(['--stream'], env=env)
+    config = agent_config.build_config(
+        ['--stream'], env={'DISCORD_CHANNEL_ID': '123', 'GOOGLE_API_KEY': 'secret'})
     assert config.stream is True
 
 
@@ -396,7 +407,7 @@ def test_agent_stream_splits_long_content_across_messages():
     assert discord.edits == [('1', '12345')]
 
 
-def test_agent_config_with_real_client_posts_reply():
+def test_agent_config_with_real_client_posts_reply(tmp_path):
     events = []
     seen_bodies = []
 
@@ -404,6 +415,8 @@ def test_agent_config_with_real_client_posts_reply():
         events.append((request.method, request.url.path))
         if request.url.path.endswith('/typing'):
             return httpx.Response(200, json={'message_send_cooldown_ms': 0})
+        if request.method == 'GET' and request.url.path.endswith('/messages'):
+            return httpx.Response(200, json=[])
         body = json.loads(request.content)
         seen_bodies.append(body)
         return httpx.Response(200, json={
@@ -414,16 +427,228 @@ def test_agent_config_with_real_client_posts_reply():
     class InlineLLM(FakeLLM):
         async def complete(self, messages, **kwargs):
             events.append(('llm', messages))
+            if messages and messages[0].get('role') == 'system' and \
+                    'persistent memory profile' in messages[0].get('content', ''):
+                return '{"user_profile": "test"}'
             return 'answer'
 
     client = Client('ja', token='t', transport=httpx.MockTransport(handler))
-    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60)
+    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60,
+                         data_dir=str(tmp_path))
     agent = ResponseAgent(client, config, llm=InlineLLM())
     try:
         run(agent.handle_message(make_target(), self_id='1'))
     finally:
         run(client.close())
-    assert [e[0] for e in events[:2]] == ['POST', 'llm']
-    assert events[0][1].endswith('/channels/123/typing')
+    assert events[0][0] == 'POST' and events[0][1].endswith('/channels/123/typing')
+    assert events[1][0] == 'GET'
+    assert events[2][0] == 'llm' and events[3][0] == 'llm'
     assert seen_bodies[0]['content'] == 'answer'
     assert seen_bodies[0]['message_reference'] == {'channel_id': '123', 'message_id': '10'}
+
+
+def make_history_message(message_id, author_id, content, when):
+    return Message(SimpleNamespace(), {
+        'id': message_id, 'channel_id': '123', 'content': content,
+        'timestamp': when.isoformat(),
+        'author': {'id': author_id, 'username': f'user{author_id}',
+                   'discriminator': '0'},
+    })
+
+
+class HistoryFakeClient(FakeClient):
+    def __init__(self, history):
+        super().__init__()
+        self.history = history
+        self.history_calls = []
+
+    async def get_messages(self, channel_id, limit=50, before=None, after=None, around=None):
+        self.history_calls.append({
+            'channel_id': channel_id, 'limit': limit,
+            'before': before, 'after': after, 'around': around,
+        })
+        return list(self.history)
+
+
+class ContextLLM(FakeLLM):
+    def __init__(self, summary, reply='reply text'):
+        super().__init__(answer=reply)
+        self.summary = summary
+        self.reply = reply
+        self.context_calls = []
+
+    async def complete(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        if messages and messages[0].get('role') == 'system' and \
+                'persistent memory profile' in messages[0].get('content', ''):
+            self.context_calls.append(messages)
+            return self.summary
+        return self.reply
+
+
+def test_agent_first_message_structures_7_day_history_and_saves_context(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from diskit.agent import ContextStore
+
+    now = datetime.now(timezone.utc)
+    history = [
+        make_history_message('1', '2', 'old topic from three days ago',
+                             now - timedelta(days=3)),
+        make_history_message('2', '1', 'assistant reply two hours ago',
+                             now - timedelta(hours=2)),
+        make_history_message('3', '2', 'recent user message',
+                             now - timedelta(hours=1)),
+    ]
+    target = make_history_message('10', '2', 'hello now', now)
+    llm = ContextLLM(
+        '<thought>plan</thought>```json\n'
+        '{"user_profile": "likes tea", "assistant_tone": "friendly", '
+        '"topics": ["tea"]}\n```', reply='Hi!')
+    discord = HistoryFakeClient(history)
+    config = AgentConfig(
+        channel_id='123', api_key='k', typing_interval=60,
+        data_dir=str(tmp_path), system_prompt='BASE SYSTEM PROMPT',
+        history_days=7, turn_days=1)
+    agent = ResponseAgent(discord, config, llm=llm)
+
+    sent = run(agent.handle_message(target, self_id='1'))
+    assert sent is not None and sent.content == 'Hi!'
+    assert len(discord.history_calls) == 1
+    assert len(llm.calls) == 2 and len(llm.context_calls) == 1
+
+    summary_prompt = '\n'.join(m['content'] for m in llm.context_calls[0])
+    assert 'old topic from three days ago' in summary_prompt
+    assert 'recent user message' in summary_prompt
+    assert 'hello now' in summary_prompt
+    assert '7 days' in summary_prompt
+
+    store = ContextStore(tmp_path)
+    saved = store.load('2')
+    assert saved == {'user_profile': 'likes tea', 'assistant_tone': 'friendly',
+                     'topics': ['tea']}
+    record = store.load_record('2')
+    assert record['channel_id'] == '123'
+
+    chat_messages = llm.calls[1][0]
+    assert chat_messages[0]['role'] == 'system'
+    system = chat_messages[0]['content']
+    assert 'BASE SYSTEM PROMPT' in system and 'likes tea' in system
+    turns = chat_messages[1:]
+    assert {'role': 'assistant', 'content': 'assistant reply two hours ago'} in turns
+    assert {'role': 'user', 'content': 'recent user message'} in turns
+    assert {'role': 'user', 'content': 'hello now'} in turns
+    # Older than one day: used for context creation, not the chat turns.
+    assert all('old topic' not in turn['content'] for turn in turns)
+
+
+def test_multiple_channels_and_context_are_individual_per_channel(tmp_path):
+    from diskit.agent import ContextStore
+
+    class SequenceContextLLM(FakeLLM):
+        def __init__(self, summaries):
+            super().__init__(answer='reply')
+            self.summaries = list(summaries)
+            self.context_calls = []
+
+        async def complete(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            if messages and messages[0].get('role') == 'system' and \
+                    'persistent memory profile' in messages[0].get('content', ''):
+                self.context_calls.append(messages)
+                return self.summaries[len(self.context_calls) - 1]
+            return 'reply'
+
+    class EmptyHistoryClient(FakeClient):
+        async def get_messages(self, channel_id, limit=50, *args, **kwargs):
+            return []
+
+    llm = SequenceContextLLM([
+        '{"user_profile": "profile for channel 111"}',
+        '{"user_profile": "profile for channel 222"}',
+    ])
+    discord = EmptyHistoryClient()
+    config = AgentConfig(
+        channel_ids=['111', '222'], api_key='k', typing_interval=60,
+        data_dir=str(tmp_path), system_prompt='SYS')
+    agent = ResponseAgent(discord, config, llm=llm)
+    assert agent.channel_ids == {'111', '222'}
+
+    first = run(agent.handle_message(
+        make_target(channel_id='111', message_id='10', author_id='2', content='one'),
+        self_id='1'))
+    second = run(agent.handle_message(
+        make_target(channel_id='222', message_id='11', author_id='2', content='two'),
+        self_id='1'))
+    assert first is not None and second is not None
+    assert len(llm.context_calls) == 2
+    assert len(llm.calls) == 4
+    # Same peer id, different channel -> context is initialized and stored separately.
+    assert llm.calls[1][0][0]['content'].count('profile for channel 111') == 1
+    assert 'profile for channel 222' not in llm.calls[1][0][0]['content']
+    assert llm.calls[3][0][0]['content'].count('profile for channel 222') == 1
+    assert 'profile for channel 111' not in llm.calls[3][0][0]['content']
+
+    store = ContextStore(tmp_path)
+    assert store.load_for('111', '2') == {'user_profile': 'profile for channel 111'}
+    assert store.load_for('222', '2') == {'user_profile': 'profile for channel 222'}
+    assert len(list(tmp_path.glob('*.json'))) == 2
+
+    # Unlisted channels are ignored completely.
+    ignored = run(agent.handle_message(
+        make_target(channel_id='333', message_id='12', author_id='2', content='ignore'),
+        self_id='1'))
+    assert ignored is None
+    assert len(llm.calls) == 4
+
+
+def test_agent_next_message_uses_saved_context_and_last_day_turns(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from diskit.agent import ContextStore
+
+    ContextStore(tmp_path).save('2', {
+        'user_profile': 'saved profile about the user',
+        'user_tone': 'casual',
+    }, channel_id='123')
+    now = datetime.now(timezone.utc)
+    history = [
+        make_history_message('5', '2', 'earlier today', now - timedelta(hours=3)),
+        make_history_message('6', '1', 'my last reply', now - timedelta(hours=2)),
+        make_history_message('10', '2', 'new question', now),
+    ]
+    llm = ContextLLM('should not be called', reply='Updated reply')
+    discord = HistoryFakeClient(history)
+    config = AgentConfig(
+        channel_id='123', api_key='k', typing_interval=60,
+        data_dir=str(tmp_path), system_prompt='BASE SYSTEM PROMPT',
+        history_days=7, turn_days=1)
+    agent = ResponseAgent(discord, config, llm=llm)
+
+    sent = run(agent.handle_message(history[-1], self_id='1'))
+    assert sent is not None and sent.content == 'Updated reply'
+    assert llm.context_calls == []
+    assert len(llm.calls) == 1
+    messages = llm.calls[0][0]
+    assert messages[0]['role'] == 'system'
+    assert 'BASE SYSTEM PROMPT' in messages[0]['content']
+    assert 'saved profile about the user' in messages[0]['content']
+    assert messages[1:] == [
+        {'role': 'user', 'content': 'earlier today'},
+        {'role': 'assistant', 'content': 'my last reply'},
+        {'role': 'user', 'content': 'new question'},
+    ]
+    assert len(discord.history_calls) == 1
+    assert discord.history_calls[0]['limit'] == 100
+
+
+def test_context_helpers_parse_fences_and_format_history():
+    from datetime import datetime, timezone
+    from diskit.agent import format_history, parse_context_json
+    from diskit.agent.context import default_data_dir
+
+    assert parse_context_json('```json\n{"topics": ["a"]}\n```') == {'topics': ['a']}
+    assert parse_context_json('not json') == {'summary': 'not json'}
+    assert parse_context_json('prefix {"x": 1} suffix') == {'x': 1}
+    assert default_data_dir({'RESPONSE_AGENT_DATA_DIR': '/tmp/ctx'}) == '/tmp/ctx'
+    assert 'user (user2)' in format_history([make_history_message(
+        '1', '2', 'hello', datetime.now(timezone.utc))], None)
+

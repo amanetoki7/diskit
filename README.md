@@ -190,13 +190,14 @@ diskit exportall --include-dm false -o "all/"
 
 ### DM 応答エージェント（`diskit.agent`）
 
-指定した 1 つの DM チャンネルを監視し、受信メッセージを OpenAI 互換 API へ送って返信します。`OPENAI_API_KEY` が設定されていれば（Google のキーも同時にある場合も）OpenAI API の `gpt-6.2-sol` を使用し、OpenAI キーがない場合だけ Google AI Studio の `gemma-4-26b-a4b-it` にフォールバックします。
+指定した 1 つまたは複数の DM チャンネルを監視し、受信メッセージを OpenAI 互換 API へ送って返信します。`OPENAI_API_KEY` が設定されていれば（Google のキーも同時にある場合も）OpenAI API の `gpt-6.2-sol` を使用し、OpenAI キーがない場合だけ Google AI Studio の `gemma-4-26b-a4b-it` にフォールバックします。
 
 - API を呼ぶ前にタイピング表示を出し、生成中は定期的に送り直します。
 - 返信は受信メッセージへのリプライとして送信します。
 - `<thought>...</thought>` の思考ブロックは表示せず、思考中もタイピング表示を継続します。
 - `RESPONSE_AGENT_STREAM=true`（`--stream`）でストリームモード。1 トークン目で返信を送信し、以降はそのメッセージを編集してストリーミング表示にします。
 - 2000 文字を超える返答は Discord の上限で分割します。
+- チャンネル＋ユーザーごとの構造化コンテキスト JSON（`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`）を保持します。`DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS`（カンマ・空白・改行区切り）または `--channel-id` の複数指定に対応し、チャンネルごとに履歴・コンテキストを個別管理します。初回はそのチャンネルの過去 7 日分の履歴を読み、同じ LLM API で相手のこと・関係性・お互いの口調・話題などを構造化して保存。次回以降はシステムプロンプト＋そのチャンネルのコンテキスト＋直近 1 日分のターン（アシスタントの返信を含む）を API に渡します。`RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` で日数を変更できます。
 
 ```bash
 export DISCORD_TOKEN='...'
@@ -206,7 +207,7 @@ python -m diskit.agent --stream
 # または: diskit-response-agent --channel-id DM_CHANNEL_ID --api-key KEY
 ```
 
-環境変数: `DISCORD_TOKEN`、`DISCORD_CHANNEL_ID`（または `--channel-id`）。プロバイダーのキー: `OPENAI_API_KEY` が設定されていれば常に OpenAI API（既定モデル `gpt-6.2-sol`、エンドポイント `https://api.openai.com/v1`）を優先し、`GOOGLE_API_KEY` / `GEMINI_API_KEY` のみの場合は Google AI（`gemma-4-26b-a4b-it`、`https://generativelanguage.googleapis.com/v1beta/openai`）を使用します。両方ある場合は OpenAI が優先されます。上書き用: `OPENAI_BASE_URL`、`OPENAI_MODEL`、`GOOGLE_AI_BASE_URL`、`GOOGLE_AI_MODEL`、`RESPONSE_AGENT_BASE_URL`、`RESPONSE_AGENT_MODEL`、`RESPONSE_AGENT_PROVIDER`（`auto` / `openai` / `google`）。その他: `RESPONSE_AGENT_STREAM`、`RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`、`RESPONSE_AGENT_MAX_TOKENS`、`RESPONSE_AGENT_TEMPERATURE`、`RESPONSE_AGENT_TYPING_INTERVAL`（既定 8 秒）、`RESPONSE_AGENT_EDIT_INTERVAL`（既定 0.8 秒）。
+環境変数: `DISCORD_TOKEN`、`DISCORD_CHANNEL_ID` / `DISCORD_CHANNEL_IDS`（1つ、またはカンマ・空白・改行区切りの複数 ID。`--channel-id` の複数指定も可）。プロバイダーのキー: `OPENAI_API_KEY` が設定されていれば常に OpenAI API（既定モデル `gpt-6.2-sol`、エンドポイント `https://api.openai.com/v1`）を優先し、`GOOGLE_API_KEY` / `GEMINI_API_KEY` のみの場合は Google AI（`gemma-4-26b-a4b-it`、`https://generativelanguage.googleapis.com/v1beta/openai`）を使用します。両方ある場合は OpenAI が優先されます。上書き用: `OPENAI_BASE_URL`、`OPENAI_MODEL`、`GOOGLE_AI_BASE_URL`、`GOOGLE_AI_MODEL`、`RESPONSE_AGENT_BASE_URL`、`RESPONSE_AGENT_MODEL`、`RESPONSE_AGENT_PROVIDER`（`auto` / `openai` / `google`）。その他: `RESPONSE_AGENT_STREAM`、`RESPONSE_AGENT_DATA_DIR`、`RESPONSE_AGENT_HISTORY_DAYS`（既定 7）、`RESPONSE_AGENT_TURN_DAYS`（既定 1）、`RESPONSE_AGENT_MAX_HISTORY_CHARS`、`RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`、`RESPONSE_AGENT_MAX_TOKENS`、`RESPONSE_AGENT_TEMPERATURE`、`RESPONSE_AGENT_TYPING_INTERVAL`（既定 8 秒）、`RESPONSE_AGENT_EDIT_INTERVAL`（既定 0.8 秒）。
 
 systemd ユニットと環境ファイルの例は [`deploy/`](deploy) にあります。`deploy/diskit-response-agent.service` を `/etc/systemd/system/` に、`deploy/diskit-response-agent.env.example` を `/etc/diskit-response-agent.env`（mode 600）にコピーして値を設定し、`sudo systemctl enable --now diskit-response-agent` で起動します。ユニットは `/opt/diskit` に配置したリポジトリと venv、`diskit` ユーザーを前提にしています。
 
