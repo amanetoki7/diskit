@@ -169,7 +169,24 @@ Replies to messages in one or more DM channels through an OpenAI-compatible API.
 - `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the reply on the first token and edits it as tokens arrive.
 - Long answers are split at Discord's 2000-character limit.
 - Uses Discord's profile `404` / code `10013` ("Unknown User") as the not-friend flag, and also handles `50007` send failures. For monitored channels only, replies that cannot be sent are kept in `RESPONSE_AGENT_DATA_DIR/reservations.json`; friend requests are sent automatically when a monitored friend is removed or a reply is blocked, and reserved replies are delivered once friendship is restored.
-- Keeps a structured per-channel+user context JSON (`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`); set multiple channels with `DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS` or repeated `--channel-id` flags and each channel gets its own history/context. On the first message from a user in a channel it reads the last 7 days of that channel's history and asks the same LLM API to structure the person, relationship, both speaking styles and topics. On later messages it sends the system prompt + that context + the last 1 day of turns (including assistant replies) to the API. `RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` tune the windows.
+- The default [雨音とき persona](diskit/agent/amanetoki.md) is bundled with the package and available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. The agent appends Discord-specific guidance on roles and available capabilities. No reference archives are required.
+- Both providers and both streaming modes share the same default. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source, the UTF-8 file wins.
+
+#### DM history and memory
+
+The agent sends a fixed `system` message, optional memory as reference data in a separate `user` message, then up to 64 recent posts in chronological order. Incoming posts use `user`, and the account's replies use `assistant`. Consecutive posts by the same speaker within 60 seconds are joined with a newline. The incoming text always stays at the end. Attachments and stickers contribute names only. Replies can include a short excerpt of a referenced message in the same DM.
+
+Once prior conversation exists, the same LLM summarizes preferences, rapport, topics, decisions and open threads. Each `RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json` stores the summary and the last summarized message ID. Incoming messages trigger incremental updates when the interval expires or new posts fill the window. History or summary failures preserve the previous record. A legacy user-only file is used only if its recorded channel ID matches.
+
+| Environment variable | CLI | Default | Purpose |
+| --- | --- | ---: | --- |
+| `RESPONSE_AGENT_HISTORY_DAYS` | `--history-days` | 7 | Memory lookback in days. Set to 0 to disable reading and writing memory |
+| `RESPONSE_AGENT_MAX_HISTORY_CHARS` | `--max-history-chars` | 40000 | History character budget per summary |
+| `RESPONSE_AGENT_CONTEXT_REFRESH_HOURS` | `--context-refresh-hours` | 24 | Refresh interval. Set to 0 to keep the initial summary without updates |
+| `RESPONSE_AGENT_TURN_DAYS` | `--turn-days` | 1 | Days of recent turns. Set to 0 for the incoming post only |
+| `RESPONSE_AGENT_MAX_TURN_CHARS` | `--max-turn-chars` | 6000 | Recent turn budget. At 0 or below the incoming post's size, only that post is included |
+
+The configured LLM API receives this history and memory. To use just the incoming post, set `--history-days 0 --turn-days 0`.
 
 ```bash
 export DISCORD_TOKEN='...'

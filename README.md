@@ -198,7 +198,24 @@ diskit exportall --include-dm false -o "all/"
 - `RESPONSE_AGENT_STREAM=true`（`--stream`）でストリームモード。1 トークン目で返信を送信し、以降はそのメッセージを編集してストリーミング表示にします。
 - 2000 文字を超える返答は Discord の上限で分割します。
 - Discord のプロフィール API が返す `404` / code `10013`（Unknown User）を非フレンド判定フラグとして使い、送信時の `50007` も捕捉します。監視対象チャンネルに限り、送れない返信は `RESPONSE_AGENT_DATA_DIR/reservations.json` に予約として保存し、監視対象ユーザーがフレンド解除された場合や予約発生時に自動でフレンド申請、フレンド復帰時に予約を送信します。
-- チャンネル＋ユーザーごとの構造化コンテキスト JSON（`RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json`）を保持します。`DISCORD_CHANNEL_ID=111,222` / `DISCORD_CHANNEL_IDS`（カンマ・空白・改行区切り）または `--channel-id` の複数指定に対応し、チャンネルごとに履歴・コンテキストを個別管理します。初回はそのチャンネルの過去 7 日分の履歴を読み、同じ LLM API で相手のこと・関係性・お互いの口調・話題などを構造化して保存。次回以降はシステムプロンプト＋そのチャンネルのコンテキスト＋直近 1 日分のターン（アシスタントの返信を含む）を API に渡します。`RESPONSE_AGENT_HISTORY_DAYS` / `RESPONSE_AGENT_TURN_DAYS` で日数を変更できます。
+- 既定の人格は[雨音とき](diskit/agent/amanetoki.md)です。共通部分は Python の `diskit.agent.AMANETOKI_SYSTEM_PROMPT` からも使えます。DM では末尾に話者の区別と、この場で使える機能の説明を加えます。会話資料の ZIP や外部ファイルは不要です。
+- OpenAI と Google、通常返信とストリーム返信で同じプロンプトを使います。`--system-prompt` / `--system-prompt-file` または `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE` で全文を置き換えられます。CLI が環境変数に優先し、同じ指定元では UTF-8 ファイルを優先します。
+
+#### DM の履歴とメモ
+
+返信用の `system` は全チャンネル共通です。相手別のメモは参考情報として `user` に分け、そのあとに相手の発言を `user`、自分の発言を `assistant` として古い順に渡します。直近の発言は最大64件で、同じ話者の60秒以内の連投を改行でまとめます。受信した本文は必ず最後に残します。添付とスタンプは名前のみ、同じ DM の返信先は取得済みの本文から短く引用します。
+
+過去のやりとりがあれば、同じ LLM に呼び方・距離感・話題・決定事項・続いている話を要約させます。メモと要約済みのメッセージ ID は `RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json` に保存します。期限が来たとき、または新しい発言で履歴の枠が埋まったときに、受信をきっかけに差分を要約します。履歴の取得や要約に失敗した場合は前のメモを維持します。旧形式のユーザー単位のファイルは、記録されたチャンネル ID が一致するときだけ使います。
+
+| 環境変数 | CLI | 既定値 | 用途 |
+| --- | --- | ---: | --- |
+| `RESPONSE_AGENT_HISTORY_DAYS` | `--history-days` | 7 | 要約でさかのぼる日数。0 でメモの読み書きを停止 |
+| `RESPONSE_AGENT_MAX_HISTORY_CHARS` | `--max-history-chars` | 40000 | 1 回の要約に含める履歴の文字数 |
+| `RESPONSE_AGENT_CONTEXT_REFRESH_HOURS` | `--context-refresh-hours` | 24 | メモ更新の間隔。0 で初回作成後の自動更新を停止 |
+| `RESPONSE_AGENT_TURN_DAYS` | `--turn-days` | 1 | 返信に含める直近の発言の日数。0 で受信分のみ |
+| `RESPONSE_AGENT_MAX_TURN_CHARS` | `--max-turn-chars` | 6000 | 直近の発言の文字数。0 または受信分だけで超える場合は受信分のみ |
+
+指定した LLM API に履歴とメモが送られます。現在の受信分だけで返信するには `--history-days 0 --turn-days 0` を指定します。
 
 ```bash
 export DISCORD_TOKEN='...'

@@ -36,7 +36,7 @@ setup(
     long_description_content_type='text/markdown',
     license='MIT',
     url='https://github.com/amanetoki7/diskit',
-    package_data={'diskit': ['py.typed']},
+    package_data={'diskit': ['py.typed'], 'diskit.agent': ['amanetoki.md']},
     classifiers=[
         'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',

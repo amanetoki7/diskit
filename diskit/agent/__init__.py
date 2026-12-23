@@ -11,7 +11,14 @@ The pieces are split so each can be used and tested on its own:
 """
 
 from .agent import ResponseAgent
-from .config import AgentConfig, build_config, parse_bool, parse_channel_ids
+from .config import (
+    AMANETOKI_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
+    AgentConfig,
+    build_config,
+    parse_bool,
+    parse_channel_ids,
+)
 from .context import (
     CONTEXT_SCHEMA_HINT,
     ContextStore,
@@ -25,9 +32,11 @@ from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
 
 __all__ = [
+    'AMANETOKI_SYSTEM_PROMPT',
     'AgentConfig',
     'CONTEXT_SCHEMA_HINT',
     'ContextStore',
+    'DEFAULT_SYSTEM_PROMPT',
     'LLMError',
     'OpenAICompatibleClient',
     'ReservationStore',
