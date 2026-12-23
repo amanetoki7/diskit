@@ -14,11 +14,15 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .config import DEFAULT_BASE_URL, DEFAULT_MODEL
+from .config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL
 
 
 class LLMError(RuntimeError):
     """The completion endpoint answered with an error or unusable body."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _content_text(value: Any) -> str:
@@ -203,7 +207,10 @@ class OpenAICompatibleClient:
             'stream': bool(stream),
         }
         if max_tokens is not None:
-            payload['max_tokens'] = int(max_tokens)
+            key = ('max_completion_tokens' if self.base_url in
+                   (DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_BASE_URL + '/chat/completions')
+                   else 'max_tokens')
+            payload[key] = int(max_tokens)
         if temperature is not None:
             payload['temperature'] = float(temperature)
         if extra:
@@ -222,17 +229,46 @@ class OpenAICompatibleClient:
         payload = self._payload(
             messages, stream=False, max_tokens=max_tokens,
             temperature=temperature, extra=extra)
+        return _extract_message(await self._post(payload))
+
+    async def complete_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]],
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return complete function calls, never publish text or a truncated call."""
+        payload = self._payload(
+            messages, stream=False, max_tokens=max_tokens, temperature=temperature,
+            extra={'tools': tools, 'tool_choice': 'required'})
+        data = await self._post(payload)
+        choices = data.get('choices') if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LLMError('Missing tool completion choice')
+        choice = choices[0]
+        message = choice.get('message')
+        if not isinstance(message, dict):
+            raise LLMError('Missing tool completion message')
+        if choice.get('finish_reason') not in (None, 'stop', 'tool_calls') or message.get('refusal'):
+            return []
+        calls = message.get('tool_calls') or []
+        if not isinstance(calls, list):
+            raise LLMError('Invalid tool_calls response')
+        return calls
+
+    async def _post(self, payload: dict[str, Any]) -> Any:
         response = await self._http.post(
             self.endpoint, headers=self._headers(), json=payload)
         if response.status_code >= 400:
             raise LLMError(
                 f'LLM request failed with {response.status_code}: '
-                f'{response.text[:500]}')
+                f'{response.text[:500]}', status_code=response.status_code)
         try:
-            data = response.json()
+            return response.json()
         except ValueError as exc:
             raise LLMError(f'LLM returned invalid JSON: {response.text[:500]}') from exc
-        return _extract_message(data)
 
     async def stream(
         self,

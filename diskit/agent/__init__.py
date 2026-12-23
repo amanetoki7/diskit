@@ -1,13 +1,12 @@
 """
-DM response agent: replies to messages in one Discord DM with an
-OpenAI-compatible chat completion API (Google AI Studio by default).
+DM response agent with function calling and text-only replies through
+an OpenAI-compatible chat completion API.
 
 The pieces are split so each can be used and tested on its own:
 
 * :class:`AgentConfig` - environment / CLI configuration.
-* :class:`OpenAICompatibleClient` - non-streaming and SSE streaming requests.
-* :class:`ResponseAgent` - gateway loop, typing indicator, reply and streaming
-  message edits.
+* :class:`OpenAICompatibleClient` - text, tool-call and SSE streaming requests.
+* :class:`ResponseAgent` - gateway events, idle decisions and Discord actions.
 """
 
 from .agent import ResponseAgent

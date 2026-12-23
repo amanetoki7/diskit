@@ -1,8 +1,4 @@
-"""
-The Discord side of the response agent: watch one DM channel, show a typing
-indicator while the model works, reply to the incoming message, and (in
-stream mode) send on the first token and keep editing the reply.
-"""
+"""Watch configured Discord DMs and run tool-based or text-only turns."""
 
 from __future__ import annotations
 
@@ -10,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
 
@@ -17,6 +14,7 @@ from ..client.client import Client
 from ..constants import RelationshipType
 from ..errors import CannotSendToUser, UnknownUser
 from ..message import Message
+from .actions import ActionTurn
 from .config import DEFAULT_SYSTEM_PROMPT, AgentConfig
 from .context import (
     MEMORY_SYSTEM_PROMPT,
@@ -26,13 +24,21 @@ from .context import (
     default_data_dir,
     render_context_data,
 )
-from .history import read_dm_history
+from .history import DMHistory, in_dm, read_dm_history
 from .llm import OpenAICompatibleClient
 from .reply import HANDOFF, RETRY_INSTRUCTION, hold_opening, identity_claim, requests_human
 from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
 
 logger = logging.getLogger('diskit.agent')
+
+
+@dataclass(frozen=True)
+class _IdleCheck:
+    channel_id: str
+    peer_id: str
+    incoming_id: str
+    latest_id: str
 
 
 def _is_not_friend_error(exc: BaseException) -> bool:
@@ -96,6 +102,10 @@ class ResponseAgent:
         self._monitored_users: set[str] = set()
         self._channel_users: dict[str, set[str]] = {}
         self._friend_requested: set[str] = set()
+        self._latest_incoming: dict[str, str] = {}
+        self._direct_channels: set[str] = set()
+        self._idle_timers: dict[str, asyncio.TimerHandle] = {}
+        self._queue: asyncio.Queue[Message | _IdleCheck | None] | None = None
 
     # ---- monitored targets, friendship and reservations ---------------
 
@@ -114,6 +124,8 @@ class ResponseAgent:
     def _track_channel(self, channel_id: str, channel: Any) -> None:
         if str(channel_id) not in self.channel_ids or channel is None:
             return
+        if getattr(channel, 'is_dm', False):
+            self._direct_channels.add(str(channel_id))
         for user_id in getattr(channel, 'recipient_ids', None) or []:
             self._track_user(str(channel_id), str(user_id))
         for user in getattr(channel, 'recipients', None) or []:
@@ -250,6 +262,14 @@ class ResponseAgent:
         if not user_id:
             return
         user_id = str(user_id)
+        if self.config.actions:
+            # Do not retry writes or request friendship from an action turn.
+            if (event.name == 'RELATIONSHIP_REMOVE'
+                    or getattr(relationship, 'type', data.get('type')) == RelationshipType.BLOCKED):
+                for channel, peers in self._channel_users.items():
+                    if user_id in peers:
+                        self._invalidate(channel)
+            return
         # Only monitored channels' peers trigger friend requests / delivery.
         if not self._is_monitored_user(user_id):
             # A stored reservation already proves this is a monitored talk.
@@ -290,6 +310,8 @@ class ResponseAgent:
             channel_id = str(getattr(channel, 'id', '') or '')
             if channel_id in self.channel_ids:
                 self._track_channel(channel_id, channel)
+        if self.config.actions:
+            return
         friend_ids: set[str] = set()
         for relationship in getattr(ready, 'relationships', None) or []:
             try:
@@ -313,7 +335,7 @@ class ResponseAgent:
     # ---- filtering ----------------------------------------------------
 
     def _matches(self, message: Message, self_id: str | None = None) -> bool:
-        if str(message.channel_id) not in self.channel_ids:
+        if str(message.channel_id) not in self.channel_ids or getattr(message, 'guild_id', None):
             return False
         author = message.author
         if author is None:
@@ -350,28 +372,31 @@ class ResponseAgent:
 
     # ---- message generation -------------------------------------------
 
-    async def _build_messages(
+    async def _context(
         self,
         message: Message,
         self_id: str | None,
         now: datetime,
-    ) -> list[dict[str, str]]:
-        """Keep the shared instructions invariant across DMs and turns."""
-        channel_id, peer_id = str(message.channel_id), str(message.author.id)
+        *,
+        peer_id: str,
+        idle: bool = False,
+    ) -> tuple[DMHistory, str]:
+        """One history walk for both reply formats. Idle turns only read memory."""
+        channel_id = str(message.channel_id)
         record = (self.context_store.load_record_for(channel_id, peer_id)
                   if self.config.history_days else None)
         saved = ContextStore.context_from_record(record)
         context = compact_context(saved)
         refresh = False
         cursor = ''
-        if self.config.history_days and callable(getattr(self.client, 'get_messages', None)):
+        if not idle and self.config.history_days and callable(getattr(self.client, 'get_messages', None)):
             refresh = saved is None or _refresh_due(
                 record or {}, now, self.config.context_refresh_hours)
             if record and saved is not None:
                 cursor = str(record.get('last_message_id') or '')
         history = await read_dm_history(
             self.client, self.config, message, self_id, now, refresh=refresh,
-            after_id=cursor if cursor.isdecimal() else None,
+            after_id=cursor if cursor.isdecimal() else None, peer_id=peer_id,
         )
         if history.delta:
             memory_input = (
@@ -390,10 +415,15 @@ class ResponseAgent:
                 logger.warning('failed to update context for %s/%s',
                                channel_id, peer_id, exc_info=True)
 
+        return history, render_context_data(context)
+
+    async def _build_messages(
+        self, message: Message, self_id: str | None, now: datetime,
+    ) -> list[dict[str, str]]:
+        history, memory = await self._context(message, self_id, now, peer_id=str(message.author.id))
         messages = []
         if self.config.system_prompt:
             messages.append({'role': 'system', 'content': self.config.system_prompt})
-        memory = render_context_data(context)
         if memory:
             messages.append({'role': 'user', 'content': memory})
         messages.extend(history.turns)
@@ -528,6 +558,82 @@ class ResponseAgent:
         await flush(True)
         return sent[0] if sent else None
 
+    # ---- action turns and optional idle decisions ----------------------
+
+    def _invalidate(self, channel: str) -> None:
+        """Invalidate older decisions immediately, even while the worker is busy."""
+        self._latest_incoming.pop(channel, None)
+        timer = self._idle_timers.pop(channel, None)
+        if timer:
+            timer.cancel()
+
+    def _incoming(self, message: Message) -> None:
+        self._invalidate(message.channel_id)
+        self._latest_incoming[message.channel_id] = message.id
+
+    def _schedule_idle(self, turn: ActionTurn) -> None:
+        channel = turn.channel_id
+        if (self._queue is None or turn.idle or not turn.ended or not turn.current()
+                or turn.blocked
+                or channel not in self.config.proactive_channel_ids
+                or self._channel_users.get(channel) != {turn.peer_id}):
+            return
+        latest = turn.sent[-1] if turn.sent else turn.anchor
+        check = _IdleCheck(channel, turn.peer_id, turn.anchor.id, latest.id)
+        self._idle_timers[channel] = asyncio.get_running_loop().call_later(
+            self.config.proactive_after, self._queue.put_nowait, check)
+
+    async def _handle_idle(self, check: _IdleCheck) -> None:
+        channel = check.channel_id
+        if (not self.config.actions or channel not in self.config.proactive_channel_ids
+                or channel not in self.channel_ids or not self._self_id
+                or self._latest_incoming.get(channel) != check.incoming_id
+                or self._channel_users.get(channel) != {check.peer_id}):
+            return
+        self._idle_timers.pop(channel, None)
+        try:
+            if channel not in self._direct_channels:
+                self._track_channel(channel, await self.client.get_channel(channel))
+                if (channel not in self._direct_channels
+                        or self._channel_users.get(channel) != {check.peer_id}):
+                    return
+            # A manual reply, a deletion or an intervening incoming post
+            # invalidates the single opportunity to start a conversation.
+            page = await self.client.get_messages(channel, 1)
+            if not page or page[0].id != check.latest_id:
+                return
+            latest = page[0]
+            if not in_dm(latest, channel, check.peer_id, self._self_id, self.config.ignore_bots):
+                return
+            await self._action_turn(latest, check.peer_id, self._self_id, idle=check)
+        except Exception as exc:
+            logger.warning('idle check failed for %s (%s)', channel, type(exc).__name__)
+
+    async def _action_turn(self, anchor: Message, peer_id: str, self_id: str | None,
+                           *, idle: _IdleCheck | None = None) -> Message | None:
+        channel = anchor.channel_id
+        incoming_id = idle.incoming_id if idle else anchor.id
+
+        def current() -> bool:
+            return (channel in self.channel_ids
+                    and self._latest_incoming.get(channel) == incoming_id
+                    and (not idle or self._queue is not None))
+
+        turn = ActionTurn(self, anchor, peer_id, self_id, idle=bool(idle), current=current)
+        try:
+            history, memory = await self._context(
+                anchor, self_id, datetime.now(timezone.utc), peer_id=peer_id, idle=bool(idle))
+            await turn.run(history, memory)
+            self._schedule_idle(turn)
+        except Exception as exc:
+            # A write may already have succeeded. Never retry a whole turn,
+            # queue its output or fall back to an unsolicited error message.
+            code = getattr(exc, 'status_code', None) or getattr(exc, 'code', None)
+            logger.warning('DM action failed in %s (%s, code=%s)', channel, type(exc).__name__, code)
+        logger.info('DM turn channel=%s trigger=%s sent=%d reactions=%d ended=%s',
+                    channel, 'idle' if idle else incoming_id, len(turn.sent), turn.reactions, turn.ended)
+        return turn.sent[0] if turn.sent else None
+
     async def handle_message(
         self,
         message: Message,
@@ -535,17 +641,19 @@ class ResponseAgent:
         self_id: str | None = None,
     ) -> Message | None:
         """
-        Handles one incoming message: typing indicator, API call, reply
-        (or streaming reply edits). Returns the first sent message, if any.
-        Exceptions from the API are logged (and optionally answered with
-        ``config.error_reply``) instead of killing the agent loop.
+        Process a DM and return the first sent message, if any.
+        Tool turns can also finish silently or with just a reaction.
         """
         if not self._matches(message, self_id):
             return None
+        if self.config.actions:
+            self._incoming(message)
         if self.config.system_prompt == DEFAULT_SYSTEM_PROMPT and requests_human(message.content):
             logger.info('manual reply requested for message %s', message.id)
             return None
         self._track_monitored_message(message)
+        if self.config.actions:
+            return await self._action_turn(message, str(message.author.id), self_id or self._self_id)
 
         await self._send_typing(message.channel_id)
         typing_task = asyncio.create_task(self._typing_keepalive(message.channel_id))
@@ -603,12 +711,19 @@ class ResponseAgent:
 
     # ---- gateway loop -------------------------------------------------
 
-    async def _worker(self, queue: 'asyncio.Queue[Message | None]') -> None:
+    async def _worker(self, queue: asyncio.Queue[Message | _IdleCheck | None]) -> None:
         while True:
             message = await queue.get()
             try:
                 if message is None:
                     return
+                if isinstance(message, _IdleCheck):
+                    if self._queue is not None:
+                        await self._handle_idle(message)
+                    continue
+                if (self.config.actions
+                        and self._latest_incoming.get(message.channel_id) != message.id):
+                    continue
                 await self.handle_message(message, self_id=self._self_id)
             finally:
                 queue.task_done()
@@ -622,12 +737,23 @@ class ResponseAgent:
             self._self_id = str(ready.user.id)
         prompt = ('amanetoki-v2' if self.config.system_prompt == DEFAULT_SYSTEM_PROMPT
                   else 'custom' if self.config.system_prompt else 'none')
-        logger.info('watching DM channels %s as %s (stream=%s, model=%s, prompt=%s)',
-                    sorted(self.channel_ids), self._self_id, self.config.stream,
-                    self.config.model, prompt)
+        logger.info('watching DM channels %s as %s (stream=%s, model=%s, prompt=%s, '
+                    'actions=%s, proactive=%s)', sorted(self.channel_ids), self._self_id,
+                    self.config.stream and not self.config.actions, self.config.model, prompt,
+                    self.config.actions, self.config.proactive_channel_ids)
         await self._sync_ready(ready)
 
-        queue: asyncio.Queue[Message | None] = asyncio.Queue()
+        queue: asyncio.Queue[Message | _IdleCheck | None] = asyncio.Queue()
+        self._queue = queue
+        # A None entry holds the whole burst for a requested manual reply.
+        bursts: dict[str, tuple[Message | None, asyncio.TimerHandle]] = {}
+
+        def flush(channel: str) -> None:
+            message, timer = bursts.pop(channel)
+            timer.cancel()
+            if message is not None and self._latest_incoming.get(channel) == message.id:
+                queue.put_nowait(message)
+
         worker = asyncio.create_task(self._worker(queue), name='response-agent-worker')
         cancelled = False
         try:
@@ -636,18 +762,45 @@ class ResponseAgent:
                                   'RELATIONSHIP_REMOVE'):
                     await self._handle_relationship_event(event)
                     continue
+                if self.config.actions and event.name == 'MESSAGE_DELETE':
+                    channel = str(event.data.get('channel_id'))
+                    if self._latest_incoming.get(channel) == str(event.data.get('id')):
+                        self._invalidate(channel)
+                    continue
                 if event.name != 'MESSAGE_CREATE' or event.message is None:
                     continue
                 message = event.message
                 if self._matches(message, self._self_id):
-                    await queue.put(message)
+                    if self.config.actions:
+                        self._incoming(message)
+                        if self.config.burst_seconds:
+                            channel = message.channel_id
+                            manual = (self.config.system_prompt == DEFAULT_SYSTEM_PROMPT
+                                      and requests_human(message.content))
+                            if channel in bursts:
+                                previous, previous_timer = bursts[channel]
+                                previous_timer.cancel()
+                                manual = manual or previous is None
+                            timer = asyncio.get_running_loop().call_later(
+                                self.config.burst_seconds, flush, channel)
+                            bursts[channel] = (None if manual else message, timer)
+                            continue
+                    queue.put_nowait(message)
         except asyncio.CancelledError:
             cancelled = True
             raise
         finally:
+            self._queue = None
+            for timer in self._idle_timers.values():
+                timer.cancel()
+            self._idle_timers.clear()
             if cancelled:
+                for _, timer in bursts.values():
+                    timer.cancel()
                 worker.cancel()
             else:
+                for channel in list(bursts):
+                    flush(channel)
                 await queue.put(None)
             try:
                 if cancelled:

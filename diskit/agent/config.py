@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -174,8 +175,17 @@ class AgentConfig:
         when ``OPENAI_API_KEY`` is present and falls back to Google AI when
         it is missing (using ``GOOGLE_API_KEY`` / ``GEMINI_API_KEY``).
     stream : :class:`bool`, default=False
-        Stream mode: send the reply on the first token and edit it as more
-        tokens arrive.
+        Stream and edit text replies when actions are disabled.
+    actions : :class:`bool` | None
+        Use Chat Completions function calls. Enabled by default for OpenAI.
+    send_messages, reactions : :class:`bool`
+        Allow the corresponding Discord operations in action mode.
+    burst_seconds : :class:`float`
+        Wait for a pause between incoming messages before making a decision.
+    proactive_channel_ids : list[:class:`str`] | None
+        Monitored DMs eligible for one idle decision after a conversation.
+    proactive_after : :class:`float`
+        Delay in seconds before an idle decision, at least one minute.
     system_prompt : :class:`str`
         Defaults to the bundled 雨音とき prompt. Pass an empty string to omit it.
     max_tokens, temperature : :class:`int` / :class:`float` | None
@@ -241,6 +251,12 @@ class AgentConfig:
     max_message_length: int = MAX_MESSAGE_LENGTH
     max_turn_chars: int = 6_000
     context_refresh_hours: float = 24.0
+    actions: bool | None = None
+    send_messages: bool = True
+    reactions: bool = True
+    burst_seconds: float = 1.2
+    proactive_channel_ids: list[str] | None = None
+    proactive_after: float = 3600.0
 
     def __post_init__(self) -> None:
         raw_ids = self.channel_ids if self.channel_ids is not None else self.channel_id
@@ -250,6 +266,19 @@ class AgentConfig:
         self.channel_ids = parsed_ids
         self.channel_id = parsed_ids[0]
         self.provider = (_normalize_provider(self.provider) or 'google')
+        if self.actions is None:
+            self.actions = self.provider == 'openai'
+        self.proactive_channel_ids = parse_channel_ids(self.proactive_channel_ids)
+        if not set(self.proactive_channel_ids).issubset(parsed_ids):
+            raise ValueError('Proactive channels must be monitored DM channels.')
+        if self.proactive_channel_ids and not self.actions:
+            raise ValueError('Proactive channels require --actions.')
+        if not self.actions and not self.send_messages:
+            raise ValueError('--no-send-messages requires --actions.')
+        if not math.isfinite(self.proactive_after) or self.proactive_after < 60:
+            raise ValueError('proactive_after must be at least 60 seconds.')
+        if not math.isfinite(self.burst_seconds) or self.burst_seconds < 0:
+            raise ValueError('burst_seconds must be finite and non-negative.')
         self.api_key = str(self.api_key).strip()
         self.model = self.model or (
             DEFAULT_OPENAI_MODEL if self.provider == 'openai' else DEFAULT_GOOGLE_MODEL)
@@ -402,13 +431,28 @@ def build_config(
                              'GOOGLE_AI_BASE_URL or the provider endpoint')
     parser.add_argument('--system-prompt', help='replace the bundled 雨音とき prompt')
     parser.add_argument('--system-prompt-file', help='read a replacement system prompt from a UTF-8 file')
+    parser.add_argument('--actions', action=argparse.BooleanOptionalAction,
+                        help='use function calls for DM actions (default on for OpenAI)')
+    parser.add_argument('--send-messages', action=argparse.BooleanOptionalAction,
+                        help='allow sending text in action mode (default on)')
+    parser.add_argument('--reactions', action=argparse.BooleanOptionalAction,
+                        help='allow reactions in action mode (default on)')
+    parser.add_argument('--burst-seconds', type=float,
+                        default=float(_env(source, 'RESPONSE_AGENT_BURST_SECONDS', default=1.2)),
+                        help='group incoming posts until this many quiet seconds (0 disables)')
+    parser.add_argument('--proactive-channel-id', '--proactive-channel-ids',
+                        dest='proactive_channel_ids', action='append', nargs='+', metavar='ID',
+                        help='allow one idle decision per conversation in these monitored DMs')
+    parser.add_argument('--proactive-after', type=float,
+                        default=float(_env(source, 'RESPONSE_AGENT_PROACTIVE_AFTER', default=3600)),
+                        help='idle delay in seconds for enabled DMs (default 3600, minimum 60)')
     parser.add_argument('--stream', dest='stream', action='store_true', default=None,
-                        help='stream mode: send on the first token and edit while generating')
+                        help='stream and edit text replies with --no-actions')
     parser.add_argument('--no-stream', dest='stream', action='store_false',
                         help='wait for the full answer, then send one reply')
     parser.add_argument('--max-tokens', type=int,
                         default=_optional_int(_env(source, 'RESPONSE_AGENT_MAX_TOKENS')),
-                        help='optional max_tokens for the completion request')
+                        help='optional completion token limit')
     parser.add_argument('--temperature', type=float,
                         default=_optional_float(_env(source, 'RESPONSE_AGENT_TEMPERATURE')),
                         help='optional sampling temperature')
@@ -500,6 +544,16 @@ def build_config(
         base_url=str(base_url),
         provider=provider,
         stream=bool(stream),
+        actions=(args.actions if args.actions is not None else
+                 parse_bool(_env(source, 'RESPONSE_AGENT_ACTIONS'), default=provider == 'openai')),
+        send_messages=(args.send_messages if args.send_messages is not None else
+                       parse_bool(_env(source, 'RESPONSE_AGENT_SEND_MESSAGES'), default=True)),
+        reactions=(args.reactions if args.reactions is not None else
+                   parse_bool(_env(source, 'RESPONSE_AGENT_REACTIONS'), default=True)),
+        burst_seconds=args.burst_seconds,
+        proactive_channel_ids=parse_channel_ids(
+            args.proactive_channel_ids or _env(source, 'RESPONSE_AGENT_PROACTIVE_CHANNEL_IDS')),
+        proactive_after=args.proactive_after,
         system_prompt=system_prompt,
         max_tokens=args.max_tokens,
         temperature=args.temperature,

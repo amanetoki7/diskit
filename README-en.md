@@ -163,21 +163,52 @@ Threads are listed through the search endpoint a user account can use (`/channel
 
 Replies to messages in one or more DM channels through an OpenAI-compatible API. It uses the OpenAI API with `gpt-6.2-sol` when `OPENAI_API_KEY` is set (even if a Google key is also present), and falls back to Google AI Studio's `gemma-4-26b-a4b-it` when only `GOOGLE_API_KEY` / `GEMINI_API_KEY` is set.
 
-- Shows a typing indicator before calling the API and keeps refreshing it while generating.
-- Sends the answer as a reply to the incoming message.
-- Hides `<thought>...</thought>` reasoning blocks and keeps the typing indicator running while the model thinks.
-- `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the opening and edits the reply as tokens arrive. The bundled prompt buffers possible handoff markers and identity preambles before publishing them.
-- Long answers are split at Discord's 2000-character limit.
-- Uses Discord's profile `404` / code `10013` ("Unknown User") as the not-friend flag, and also handles `50007` send failures. For monitored channels only, replies that cannot be sent are kept in `RESPONSE_AGENT_DATA_DIR/reservations.json`; friend requests are sent automatically when a monitored friend is removed or a reply is blocked, and reserved replies are delivered once friendship is restored.
-- The default [雨音とき persona](diskit/agent/amanetoki.md) is bundled with the package and available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. The agent appends Discord-specific guidance on roles and available capabilities. No reference archives are required.
-- Both providers and both streaming modes share the same default. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source, the UTF-8 file wins.
-- The bundled character replies in the first person. Direct questions about the actual sender and requests for the account owner can be left to the owner for that turn. A detected identity preamble triggers one retry before sending. Repeated matches are neither sent nor queued. Custom prompts bypass these checks.
+#### Choosing actions
 
-Startup logs show `prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`. The CLI logs to stderr and keeps no local log file of full conversations or API payloads. The runtime and API provider may keep separate records.
+OpenAI uses function calling by default. After a 1.2-second pause in incoming messages, the model reads the recent conversation and chooses which posts to address. A new arrival supersedes any remaining actions from the previous decision.
+
+| Function | Effect |
+| --- | --- |
+| `send_message(content, reply_to)` | Send a plain message with `null` or quote an earlier message by its string ID. May be called several times |
+| `add_reaction(message_id, emoji)` | React to a specific post. A reaction can be the only action |
+| `get_message(message_id)` | Read a known post or its referenced message again |
+| `get_history(before)` | Read up to ten older messages within the recent history window, starting before a known ID |
+| `end_turn()` | Finish, optionally without sending anything. Subsequent calls in the batch are ignored |
+
+The runtime fixes the channel, checks friendship, and fetches quoted or reacted-to posts again to verify the channel and author. Deleted targets never turn into plain messages. Text mentions cannot ping anyone. Use `--no-mention-author` to disable reply notifications too.
+
+Each turn permits up to six model decisions, twelve function calls, and five Discord writes including reactions and 2000-character message segments. The agent executes complete calls in order. It never publishes free-form model output, typing indicators, or error replies in this mode. Failed actions do not trigger friend requests or pending deliveries. Existing text-mode reservations stay on disk.
+
+| Environment variable | CLI | Default |
+| --- | --- | --- |
+| `RESPONSE_AGENT_ACTIONS` | `--actions` / `--no-actions` | On for OpenAI, off for Google |
+| `RESPONSE_AGENT_SEND_MESSAGES` | `--no-send-messages` disables text sends | On |
+| `RESPONSE_AGENT_REACTIONS` | `--no-reactions` disables reactions | On |
+| `RESPONSE_AGENT_BURST_SECONDS` | `--burst-seconds` | 1.2 seconds, 0 disables the wait |
+| `RESPONSE_AGENT_PROACTIVE_CHANNEL_IDS` | `--proactive-channel-id` | Empty, no proactive turns |
+| `RESPONSE_AGENT_PROACTIVE_AFTER` | `--proactive-after` | 3600 seconds, minimum 60 |
+
+#### Starting a conversation
+
+Enable this only for monitored one-to-one DMs where the recipient welcomes automated messages. This example lets the model decide once, an hour after a turn ends, whether to start a conversation.
+
+```sh
+python -m diskit.agent --actions --channel-id 123 --proactive-channel-id 123 --proactive-after 3600
+```
+
+An idle decision has `trigger.type` set to `idle` and `trigger.message_id` set to `null`. The model can stay silent. New arrivals and manual replies invalidate the old opportunity. Idle decisions cannot schedule further idle decisions. Timers expire on shutdown, and starting the agent alone never triggers outreach.
+
+#### Text replies and shared settings
+
+With `--no-actions`, the agent quotes the incoming message and refreshes the typing indicator during generation. Use `--stream` (`RESPONSE_AGENT_STREAM=true`) for progressive edits. This mode retains automatic friend requests and delivery of replies held in `RESPONSE_AGENT_DATA_DIR/reservations.json` after a failed friendship check or a 50007 send error.
+
+The bundled [雨音とき persona](diskit/agent/amanetoki.md) is also available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source the UTF-8 file wins. Action mode appends the tool instructions even with a custom persona. The bundled character leaves direct questions about authorship and requests for the account owner to the owner.
+
+Startup logs include `actions`, `proactive` and the persona setting (`prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`). The CLI logs triggers and action counts to stderr and keeps no local log file of full conversations or API payloads. The runtime and API provider may keep separate records.
 
 #### DM history and memory
 
-The agent sends a fixed `system` message, optional memory as reference data in a separate `user` message, then up to 64 recent posts in chronological order. Incoming posts use `user`, and the account's replies use `assistant`. Consecutive posts by the same speaker within 60 seconds are joined with a newline. The incoming text always stays at the end. Attachments and stickers contribute names only. Replies can include a short excerpt of a referenced message in the same DM.
+The agent sends a fixed `system` message, optional memory in a separate `user` message and up to 64 posts in chronological order. Action mode keeps the `trigger` separate from the JSON message list. Each row has `id`, `author`, `timestamp`, `content`, `reply_to` and `reactions`. The character budget includes this metadata. Text mode uses `user` and `assistant` roles and joins consecutive posts from the same speaker within 60 seconds. Both modes preserve the incoming post and include only names for attachments and stickers.
 
 Once prior conversation exists, the same LLM summarizes preferences, rapport, topics, decisions and open threads. Each `RESPONSE_AGENT_DATA_DIR/<channel>_<user>.json` stores the summary and the last summarized message ID. Incoming messages trigger incremental updates when the interval expires or new posts fill the window. History or summary failures preserve the previous record. A legacy user-only file is used only if its recorded channel ID matches.
 

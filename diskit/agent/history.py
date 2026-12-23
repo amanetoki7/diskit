@@ -27,10 +27,13 @@ def _time(message: Message) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _in_dm(message: Message, target: Message, self_id: str | None, ignore_bots: bool) -> bool:
+def in_dm(message: Message, channel_id: str, peer_id: str, self_id: str | None,
+          ignore_bots: bool) -> bool:
+    """Check both participants as well as the channel, including on tool lookups."""
     author = getattr(message, 'author', None)
-    participants = (str(target.author.id), self_id)
-    if (author is None or str(message.channel_id) != str(target.channel_id)
+    participants = (peer_id, self_id)
+    if (author is None or str(message.channel_id) != channel_id
+            or getattr(message, 'guild_id', None)
             or str(author.id) not in participants
             or (ignore_bots and getattr(author, 'bot', False))
             or getattr(message, 'is_system', False) or getattr(message, 'webhook_id', None)):
@@ -38,7 +41,7 @@ def _in_dm(message: Message, target: Message, self_id: str | None, ignore_bots: 
     # In a group DM our own replies can be addressed to a different peer.
     ref = getattr(message, 'referenced_message', None)
     if str(author.id) == self_id and ref is not None:
-        return (ref.channel_id == target.channel_id and ref.author is not None
+        return (ref.channel_id == channel_id and ref.author is not None
                 and str(ref.author.id) in participants)
     return True
 
@@ -56,13 +59,33 @@ def _body(message: Message) -> str:
     return ' '.join(parts).strip()
 
 
-def _text(message: Message, target: Message, self_id: str | None, ignore_bots: bool) -> str:
+def message_row(message: Message, peer_id: str, self_id: str | None,
+                ignore_bots: bool) -> dict[str, Any]:
+    """Keep real Discord IDs as strings. Never parse IDs out of user text."""
+    timestamp = _time(message)
+    link = message.message_reference
+    ref = message.referenced_message
+    reply_to = None
+    if ((not link or (link.type == 0 and link.channel_id in (None, message.channel_id)))
+            and (not ref or in_dm(ref, message.channel_id, peer_id, self_id, ignore_bots))):
+        reply_to = link.message_id if link else ref.id if ref else None
+    return {
+        'id': message.id,
+        'author': '自分' if _role(message, self_id) == 'assistant' else '相手',
+        'timestamp': timestamp.isoformat(timespec='seconds') if timestamp else None,
+        'content': _body(message),
+        'reply_to': reply_to,
+        'reactions': [{'emoji': r.emoji_string, 'count': r.count, 'me': r.me}
+                      for r in message.reactions],
+    }
+
+
+def _text(message: Message, peer_id: str, self_id: str | None, ignore_bots: bool) -> str:
     body = _body(message)
-    # Replies sent by this agent always quote the target. Repeating that
-    # quote on each assistant turn doubles the size of ordinary exchanges.
+    # Bound repeated quotes in the text-only transcript.
     ref = getattr(message, 'referenced_message', None)
     if (ref and _role(message, self_id) == 'user'
-            and _in_dm(ref, target, self_id, ignore_bots)):
+            and in_dm(ref, message.channel_id, peer_id, self_id, ignore_bots)):
         quote = _body(ref)
         if quote:
             preview = quote if len(quote) <= 160 else quote[:159] + '…'
@@ -131,6 +154,7 @@ async def _messages(client: Client, target: Message) -> AsyncIterator[Message]:
 class DMHistory:
     turns: list[dict[str, str]]
     delta: str
+    rows: list[dict[str, Any]]
 
 
 def _merge_turns(recent: list[tuple[str, str, datetime | None]]) -> list[dict[str, str]]:
@@ -150,8 +174,10 @@ def _merge_turns(recent: list[tuple[str, str, datetime | None]]) -> list[dict[st
 async def read_dm_history(
     client: Client, config: AgentConfig, target: Message, self_id: str | None,
     now: datetime, *, refresh: bool, after_id: str | None,
+    peer_id: str | None = None,
 ) -> DMHistory:
     """Stop paging when both windows are full. Never checkpoint a partial read."""
+    peer_id = peer_id or str(target.author.id)
     turn_cutoff = now - timedelta(days=config.turn_days)
     memory_cutoff = now - timedelta(days=config.history_days)
     turn_left = config.max_turn_chars if config.turn_days else 0
@@ -161,6 +187,7 @@ async def read_dm_history(
     watch_capacity = bool(after_id and config.context_refresh_hours and turn_left)
     memory_left = config.max_history_chars if refresh or watch_capacity else 0
     recent: list[tuple[str, str, datetime | None]] = []
+    rows: list[dict[str, Any]] = []
     lines: list[str] = []
     try:
         async for item in _messages(client, target):
@@ -173,13 +200,21 @@ async def read_dm_history(
             if item is not target:
                 if turn_left <= 0 and memory_left <= 0:
                     break
-                if not _in_dm(item, target, self_id, config.ignore_bots):
+                if not in_dm(item, target.channel_id, peer_id, self_id, config.ignore_bots):
                     continue
             role = _role(item, self_id)
-            text = _text(item, target, self_id, config.ignore_bots)
+            text = _text(item, peer_id, self_id, config.ignore_bots)
             if item is target:
                 text = text or '[本文なし]'
-            if text and (item is target or turn_left > 0):
+            if config.actions and (item is target or turn_left > 0):
+                row = message_row(item, peer_id, self_id, config.ignore_bots)
+                size = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')))
+                if item is target or size <= turn_left:
+                    rows.append(row)
+                turn_left -= size + 1
+                if len(rows) >= MAX_RECENT_MESSAGES:
+                    turn_left = 0
+            elif text and (item is target or turn_left > 0):
                 if item is target or len(text) <= turn_left:
                     recent.append((role, text, timestamp))
                 turn_left -= len(text) + 1
@@ -199,4 +234,4 @@ async def read_dm_history(
         lines.clear()
     # A first isolated message needs no separate profile generation.
     delta = '\n'.join(reversed(lines)) if refresh and (len(lines) > 1 or after_id) else ''
-    return DMHistory(_merge_turns(recent), delta)
+    return DMHistory(_merge_turns(recent), delta, list(reversed(rows)))
