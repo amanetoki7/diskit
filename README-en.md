@@ -232,7 +232,33 @@ python -m diskit.agent --stream
 
 Environment variables: `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID` / `DISCORD_CHANNEL_IDS` (one id or comma/space/newline separated ids; or repeated `--channel-id`). Provider keys: `OPENAI_API_KEY` (OpenAI, default model `gpt-6.2-sol`, endpoint `https://api.openai.com/v1`) takes priority whenever set; `GOOGLE_API_KEY` / `GEMINI_API_KEY` fall back to Google AI (`gemma-4-26b-a4b-it`, `https://generativelanguage.googleapis.com/v1beta/openai`). `OPENAI_API_KEY` wins when both keys exist. Overrides: `OPENAI_BASE_URL`, `OPENAI_MODEL`, `GOOGLE_AI_BASE_URL`, `GOOGLE_AI_MODEL`, `RESPONSE_AGENT_BASE_URL`, `RESPONSE_AGENT_MODEL`, `RESPONSE_AGENT_PROVIDER` (`auto` / `openai` / `google`). Other settings: `RESPONSE_AGENT_STREAM`, `RESPONSE_AGENT_DATA_DIR`, `RESPONSE_AGENT_HISTORY_DAYS` (default 7), `RESPONSE_AGENT_TURN_DAYS` (default 1), `RESPONSE_AGENT_MAX_HISTORY_CHARS`, `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`, `RESPONSE_AGENT_MAX_TOKENS`, `RESPONSE_AGENT_TEMPERATURE`, `RESPONSE_AGENT_TYPING_INTERVAL` (default 8 s), `RESPONSE_AGENT_EDIT_INTERVAL` (default 0.8 s).
 
-systemd files are in [`deploy/`](deploy): install `deploy/diskit-response-agent.service` to `/etc/systemd/system/`, copy `deploy/diskit-response-agent.env.example` to `/etc/diskit-response-agent.env` (mode 600) and fill it in, then `sudo systemctl enable --now diskit-response-agent`. The unit assumes the repository and virtualenv are under `/opt/diskit` and runs as the `diskit` user.
+#### Running under systemd
+
+On the server that holds the checkout, run these three commands. They need systemd and Python 3.10 or newer (plus `python3-venv` on Debian / Ubuntu).
+
+```bash
+sudo sh deploy/install.sh                   # service user, code and unit
+sudoedit /etc/diskit-response-agent.env     # tokens and DM channel IDs
+sudo systemctl enable --now diskit-response-agent
+```
+
+To upgrade, run `sudo sh deploy/install.sh` again after `git pull`. It restarts a running service, leaves a stopped one stopped and never overwrites the environment file. Follow the log with `journalctl -u diskit-response-agent -f`.
+
+| Path | Contents | Access |
+| --- | --- | --- |
+| `/opt/diskit-response-agent` | Virtualenv with the code | Owned by root, read-only for the service |
+| `/etc/diskit-response-agent.env` | Tokens and settings | Root only (600). systemd reads it and passes the values as environment variables |
+| `/var/lib/diskit-response-agent` | Per-DM memory | `diskit` user only (700) |
+
+The service runs as the unprivileged `diskit` user. It is not restarted after exit status 2, which means a missing setting or a rejected token. `sudo sh deploy/install.sh --uninstall` removes the service and the code and keeps the environment file, the memory and the `diskit` user.
+
+To carry over memory from manual runs, copy it before the first start.
+
+```bash
+sudo install -d -m 700 -o diskit -g diskit /var/lib/diskit-response-agent
+sudo cp ~/.local/share/diskit/response-agent/*.json /var/lib/diskit-response-agent/
+sudo chown -R diskit:diskit /var/lib/diskit-response-agent
+```
 
 ## Features
 

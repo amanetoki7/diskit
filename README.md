@@ -263,7 +263,33 @@ python -m diskit.agent --stream
 
 環境変数: `DISCORD_TOKEN`、`DISCORD_CHANNEL_ID` / `DISCORD_CHANNEL_IDS`（1つ、またはカンマ・空白・改行区切りの複数 ID。`--channel-id` の複数指定も可）。プロバイダーのキー: `OPENAI_API_KEY` が設定されていれば常に OpenAI API（既定モデル `gpt-6.2-sol`、エンドポイント `https://api.openai.com/v1`）を優先し、`GOOGLE_API_KEY` / `GEMINI_API_KEY` のみの場合は Google AI（`gemma-4-26b-a4b-it`、`https://generativelanguage.googleapis.com/v1beta/openai`）を使用します。両方ある場合は OpenAI が優先されます。上書き用: `OPENAI_BASE_URL`、`OPENAI_MODEL`、`GOOGLE_AI_BASE_URL`、`GOOGLE_AI_MODEL`、`RESPONSE_AGENT_BASE_URL`、`RESPONSE_AGENT_MODEL`、`RESPONSE_AGENT_PROVIDER`（`auto` / `openai` / `google`）。その他: `RESPONSE_AGENT_STREAM`、`RESPONSE_AGENT_DATA_DIR`、`RESPONSE_AGENT_HISTORY_DAYS`（既定 7）、`RESPONSE_AGENT_TURN_DAYS`（既定 1）、`RESPONSE_AGENT_MAX_HISTORY_CHARS`、`RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`、`RESPONSE_AGENT_MAX_TOKENS`、`RESPONSE_AGENT_TEMPERATURE`、`RESPONSE_AGENT_TYPING_INTERVAL`（既定 8 秒）、`RESPONSE_AGENT_EDIT_INTERVAL`（既定 0.8 秒）。
 
-systemd ユニットと環境ファイルの例は [`deploy/`](deploy) にあります。`deploy/diskit-response-agent.service` を `/etc/systemd/system/` に、`deploy/diskit-response-agent.env.example` を `/etc/diskit-response-agent.env`（mode 600）にコピーして値を設定し、`sudo systemctl enable --now diskit-response-agent` で起動します。ユニットは `/opt/diskit` に配置したリポジトリと venv、`diskit` ユーザーを前提にしています。
+#### systemd で常駐させる
+
+リポジトリを取得したサーバーで、次の 3 つを実行します。systemd と Python 3.10 以上が必要です（Debian / Ubuntu では `python3-venv` も）。
+
+```bash
+sudo sh deploy/install.sh                   # 専用ユーザー、コード、ユニットを配置
+sudoedit /etc/diskit-response-agent.env     # トークンと DM チャンネル ID を記入
+sudo systemctl enable --now diskit-response-agent
+```
+
+更新するときは `git pull` のあとに `sudo sh deploy/install.sh` をもう一度実行します。稼働中なら再起動し、停止中なら起動しません。環境ファイルは上書きしません。ログは `journalctl -u diskit-response-agent -f` で確認できます。
+
+| 場所 | 内容 | 権限 |
+| --- | --- | --- |
+| `/opt/diskit-response-agent` | コードを入れた venv | root 所有。サービスからは読み取りのみ |
+| `/etc/diskit-response-agent.env` | トークンと設定 | root のみ（600）。systemd が読み込み、環境変数として渡します |
+| `/var/lib/diskit-response-agent` | 相手別のメモ | `diskit` ユーザーのみ（700） |
+
+サービスは権限を持たない `diskit` ユーザーで動きます。設定の不足や無効なトークンで終了したとき（終了コード 2）は、自動で再起動しません。`sudo sh deploy/install.sh --uninstall` はサービスとコードを削除し、環境ファイル、メモ、`diskit` ユーザーを残します。
+
+手動実行で作ったメモを引き継ぐには、サービスを起動する前にコピーします。
+
+```bash
+sudo install -d -m 700 -o diskit -g diskit /var/lib/diskit-response-agent
+sudo cp ~/.local/share/diskit/response-agent/*.json /var/lib/diskit-response-agent/
+sudo chown -R diskit:diskit /var/lib/diskit-response-agent
+```
 
 ## 主な機能
 
