@@ -165,7 +165,7 @@ Replies to messages in one or more DM channels through an OpenAI-compatible API.
 
 #### Choosing actions
 
-OpenAI uses function calling by default. After a 1.2-second pause in incoming messages, the model reads the recent conversation and chooses which posts to address. A new arrival supersedes any remaining actions from the previous decision.
+OpenAI uses function calling by default. On the OpenAI API (`https://api.openai.com/v1`), action decisions go to the Responses API (`/v1/responses`), because reasoning models such as `gpt-6.2-sol` reject function tools on Chat Completions. Memory summaries, `--no-actions` replies and other OpenAI-compatible endpoints stay on Chat Completions. After a 1.2-second pause in incoming messages, the model reads the recent conversation and chooses which posts to address. A new arrival supersedes any remaining actions from the previous decision.
 
 | Function | Effect |
 | --- | --- |
@@ -204,7 +204,7 @@ With `--no-actions`, the agent quotes the incoming message and refreshes the typ
 
 The bundled [雨音とき persona](diskit/agent/amanetoki.md) is also available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source the UTF-8 file wins. Action mode appends the tool instructions even with a custom persona. The bundled character leaves direct questions about authorship and requests for the account owner to the owner.
 
-Startup logs include `actions`, `proactive` and the persona setting (`prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`). The CLI logs triggers and action counts to stderr and keeps no local log file of full conversations or API payloads. The runtime and API provider may keep separate records.
+Startup logs include `actions`, `proactive` and the persona setting (`prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`). The CLI logs triggers and action counts to stderr and keeps no local log file of full conversations or API payloads. When the API rejects an action request, the `DM action failed` line includes the error type, parameter and message the API returned. The runtime and API provider may keep separate records. OpenAI stores Responses API results according to its `store` default.
 
 #### DM history and memory
 

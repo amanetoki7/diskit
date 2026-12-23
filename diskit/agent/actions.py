@@ -1,4 +1,4 @@
-"""Bounded Chat Completions tool loop for one Discord DM and one decision."""
+"""Bounded function-calling loop for one Discord DM and one decision."""
 
 from __future__ import annotations
 

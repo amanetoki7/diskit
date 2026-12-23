@@ -25,7 +25,7 @@ from .context import (
     render_context_data,
 )
 from .history import DMHistory, in_dm, read_dm_history
-from .llm import OpenAICompatibleClient
+from .llm import LLMError, OpenAICompatibleClient
 from .reply import HANDOFF, RETRY_INSTRUCTION, hold_opening, identity_claim, requests_human
 from .reservations import ReservationStore
 from .thought import ThoughtFilter, strip_thoughts
@@ -629,7 +629,10 @@ class ResponseAgent:
             # A write may already have succeeded. Never retry a whole turn,
             # queue its output or fall back to an unsolicited error message.
             code = getattr(exc, 'status_code', None) or getattr(exc, 'code', None)
-            logger.warning('DM action failed in %s (%s, code=%s)', channel, type(exc).__name__, code)
+            # Only the provider's own error fields are logged, never the request.
+            detail = exc.detail if isinstance(exc, LLMError) else None
+            logger.warning('DM action failed in %s (%s, code=%s)%s', channel,
+                           type(exc).__name__, code, f': {detail}' if detail else '')
         logger.info('DM turn channel=%s trigger=%s sent=%d reactions=%d ended=%s',
                     channel, 'idle' if idle else incoming_id, len(turn.sent), turn.reactions, turn.ended)
         return turn.sent[0] if turn.sent else None

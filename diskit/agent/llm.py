@@ -5,6 +5,10 @@ Google AI Studio exposes an OpenAI-compatible endpoint at
 ``https://generativelanguage.googleapis.com/v1beta/openai``; the default
 model is ``gemma-4-26b-a4b-it``. Only ``httpx`` is used, so the agent does
 not need the ``openai`` package.
+
+Text requests always use ``/chat/completions``. Function calls on OpenAI's
+own API go through ``/responses``: its reasoning models reject function
+tools on Chat Completions.
 """
 
 from __future__ import annotations
@@ -18,11 +22,77 @@ from .config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL
 
 
 class LLMError(RuntimeError):
-    """The completion endpoint answered with an error or unusable body."""
+    """
+    The completion endpoint answered with an error or unusable body.
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    ``detail`` holds the provider's own error fields when it sent any. It is
+    short enough for a log line, unlike the raw body kept in the message.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 detail: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.detail = detail
+
+
+def _error_detail(body: str) -> str | None:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(data, list) and data:
+        data = data[0]
+    error = data.get('error') if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return None
+    parts = [f'{key}={error[key]}' for key in ('type', 'code', 'status', 'param')
+             if isinstance(error.get(key), (str, int)) and error[key] != '']
+    message = error.get('message')
+    if isinstance(message, str) and message.strip():
+        parts.append(' '.join(message.split())[:300])
+    return ', '.join(parts) or None
+
+
+def _responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rewrite a Chat Completions transcript as Responses API input items."""
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get('role') == 'tool':
+            items.append({'type': 'function_call_output', 'call_id': message['tool_call_id'],
+                          'output': message['content']})
+        elif message.get('tool_calls'):
+            for call in message['tool_calls']:
+                items.append({'type': 'function_call', 'call_id': call['id'],
+                              'name': call['function']['name'],
+                              'arguments': call['function']['arguments']})
+        else:
+            items.append({'role': message['role'], 'content': message.get('content') or ''})
+    return items
+
+
+def _responses_calls(data: Any) -> list[dict[str, Any]]:
+    """Return the function calls of a finished response in Chat Completions shape."""
+    output = data.get('output') if isinstance(data, dict) else None
+    if not isinstance(output, list):
+        raise LLMError('Missing tool response output')
+    if data.get('status') not in (None, 'completed'):
+        return []
+    calls: list[dict[str, Any]] = []
+    for item in output:
+        if not isinstance(item, dict):
+            raise LLMError('Invalid tool response output')
+        if item.get('type') == 'message':
+            content = item.get('content')
+            if any(isinstance(part, dict) and part.get('type') == 'refusal'
+                   for part in (content if isinstance(content, list) else [])):
+                return []
+        elif item.get('type') == 'function_call':
+            if item.get('status') not in (None, 'completed'):
+                return []
+            calls.append({'id': item.get('call_id'), 'type': 'function', 'function': {
+                'name': item.get('name'), 'arguments': item.get('arguments')}})
+    return calls
 
 
 def _content_text(value: Any) -> str:
@@ -183,6 +253,18 @@ class OpenAICompatibleClient:
             return self.base_url
         return self.base_url + '/chat/completions'
 
+    @property
+    def _openai(self) -> bool:
+        return self.base_url in (DEFAULT_OPENAI_BASE_URL,
+                                 DEFAULT_OPENAI_BASE_URL + '/chat/completions')
+
+    def _failure(self, status: int, body: str) -> LLMError:
+        detail = _error_detail(body)
+        if detail and self.api_key:
+            detail = detail.replace(self.api_key, '[redacted]')
+        return LLMError(f'LLM request failed with {status}: {body[:500]}',
+                        status_code=status, detail=detail)
+
     def _headers(self, *, stream: bool = False) -> dict[str, str]:
         headers = {'content-type': 'application/json'}
         if self.api_key:
@@ -207,9 +289,7 @@ class OpenAICompatibleClient:
             'stream': bool(stream),
         }
         if max_tokens is not None:
-            key = ('max_completion_tokens' if self.base_url in
-                   (DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_BASE_URL + '/chat/completions')
-                   else 'max_tokens')
+            key = 'max_completion_tokens' if self._openai else 'max_tokens'
             payload[key] = int(max_tokens)
         if temperature is not None:
             payload['temperature'] = float(temperature)
@@ -240,6 +320,19 @@ class OpenAICompatibleClient:
         temperature: float | None = None,
     ) -> list[dict[str, Any]]:
         """Return complete function calls, never publish text or a truncated call."""
+        if self._openai:
+            payload: dict[str, Any] = {
+                'model': self.model,
+                'input': _responses_input(messages),
+                'tools': [{'type': 'function', **tool['function']} for tool in tools],
+                'tool_choice': 'required',
+            }
+            if max_tokens is not None:
+                payload['max_output_tokens'] = int(max_tokens)
+            if temperature is not None:
+                payload['temperature'] = float(temperature)
+            return _responses_calls(
+                await self._post(payload, DEFAULT_OPENAI_BASE_URL + '/responses'))
         payload = self._payload(
             messages, stream=False, max_tokens=max_tokens, temperature=temperature,
             extra={'tools': tools, 'tool_choice': 'required'})
@@ -258,13 +351,11 @@ class OpenAICompatibleClient:
             raise LLMError('Invalid tool_calls response')
         return calls
 
-    async def _post(self, payload: dict[str, Any]) -> Any:
+    async def _post(self, payload: dict[str, Any], url: str | None = None) -> Any:
         response = await self._http.post(
-            self.endpoint, headers=self._headers(), json=payload)
+            url or self.endpoint, headers=self._headers(), json=payload)
         if response.status_code >= 400:
-            raise LLMError(
-                f'LLM request failed with {response.status_code}: '
-                f'{response.text[:500]}', status_code=response.status_code)
+            raise self._failure(response.status_code, response.text)
         try:
             return response.json()
         except ValueError as exc:
@@ -287,8 +378,7 @@ class OpenAICompatibleClient:
         ) as response:
             if response.status_code >= 400:
                 body = (await response.aread()).decode('utf-8', errors='replace')
-                raise LLMError(
-                    f'LLM request failed with {response.status_code}: {body[:500]}')
+                raise self._failure(response.status_code, body)
             content_type = response.headers.get('content-type', '')
             if 'text/event-stream' in content_type.lower():
                 async for data in _iter_sse_data(response):

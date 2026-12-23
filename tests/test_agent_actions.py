@@ -1,4 +1,4 @@
-"""All Discord and Chat Completions traffic in these tests stays in process."""
+"""All Discord and model API traffic in these tests stays in process."""
 
 import asyncio
 import json
@@ -117,24 +117,41 @@ def test_config_action_defaults_and_cli():
         build_config(['--actions', '--proactive-after', 'nan'], env)
 
 
-@pytest.mark.parametrize('mention', [True, False])
-def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
+FIRST = [send(1, 'なにかったの？', '101'), send(2, 'にゃーん'), react(3)]
+
+
+def chat_answer(calls):
+    return {'choices': [{'finish_reason': 'tool_calls', 'message': {
+        'role': 'assistant', 'content': 'unpublished', 'tool_calls': calls}}]}
+
+
+def response_item(item):
+    return {'type': 'function_call', 'id': 'fc_' + item['id'], 'status': 'completed',
+            'call_id': item['id'], **item['function']}
+
+
+def responses_answer(calls):
+    return {'status': 'completed', 'output': [
+        {'type': 'reasoning', 'id': 'rs_1', 'summary': []},
+        {'type': 'message', 'role': 'assistant',
+         'content': [{'type': 'output_text', 'text': 'unpublished'}]},
+        *map(response_item, calls)]}
+
+
+def mixed_turn(tmp_path, mention, base_url, answer):
     """Incoming #103 can lead to a reply to #101, a plain post, and a reaction to #102."""
     posts = [post(101, 'SSDあたらしいの買った'),
              post(102, 'そういえば今日さむい',
                   reactions=[{'count': 1, 'emoji': {'name': '⛄'}, 'me': False}]),
              post(103, message_reference={'message_id': '101', 'channel_id': '123'})]
     requests, writes, lookups = [], [], []
-    first = [send(1, 'なにかったの？', '101'), send(2, 'にゃーん'), react(3)]
 
     def handle(request):
         path = request.url.path
-        if path.endswith('/chat/completions'):
-            requests.append(json.loads(request.content))
-            calls = first if len(requests) == 1 else [END, send(5, '遅い')]
-            return httpx.Response(200, json={'choices': [{
-                'finish_reason': 'tool_calls', 'message': {
-                    'role': 'assistant', 'content': 'unpublished', 'tool_calls': calls}}]})
+        if path.endswith(('/chat/completions', '/responses')):
+            requests.append((path, json.loads(request.content)))
+            return httpx.Response(200, json=answer(
+                FIRST if len(requests) == 1 else [END, send(5, '遅い')]))
         if path.endswith('/profile'):
             return httpx.Response(200, json={})
         if request.method == 'GET' and path.endswith('/messages'):
@@ -152,8 +169,7 @@ def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
         transport = httpx.MockTransport(handle)
         client = Client('ja', token='mock', transport=transport)
         try:
-            async with OpenAICompatibleClient('mock', model='gpt-6.2-sol',
-                                               base_url='https://api.openai.com/v1',
+            async with OpenAICompatibleClient('mock', model='gpt-6.2-sol', base_url=base_url,
                                                transport=transport) as llm:
                 agent = agent_for(tmp_path, client, llm, stream=True, mention_author=mention,
                                   max_tokens=2048)
@@ -163,19 +179,26 @@ def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
 
     result = asyncio.run(scenario())
     assert result.id == '201'
-    assert len(requests) == 2
-    payload = requests[0]
-    assert payload['model'] == 'gpt-6.2-sol' and payload['stream'] is False
-    assert payload['max_completion_tokens'] == 2048 and 'max_tokens' not in payload
-    assert payload['tool_choice'] == 'required'
-    functions = {t['function']['name']: t['function'] for t in payload['tools']}
+    assert lookups == ['101', '102']
+    assert len(writes) == 3
+    assert writes[0]['content'] == 'なにかったの？'
+    assert writes[0]['message_reference'] == {
+        'channel_id': '123', 'message_id': '101', 'fail_if_not_exists': True}
+    assert writes[0]['allowed_mentions'] == {'parse': [], 'replied_user': mention}
+    assert 'message_reference' not in writes[1] and writes[1]['content'] == 'にゃーん'
+    assert writes[1]['allowed_mentions'] == {'parse': [], 'replied_user': False}
+    assert writes[2].endswith('/channels/123/messages/102/reactions/🥶/@me')
+    return requests
+
+
+def check_first_request(payload, functions, system, data):
+    assert payload['model'] == 'gpt-6.2-sol' and payload['tool_choice'] == 'required'
     assert set(functions) == {'send_message', 'add_reaction', 'end_turn', 'get_history', 'get_message'}
     for fn in functions.values():
         schema = fn['parameters']
         assert fn['strict'] and schema['additionalProperties'] is False
         assert set(schema['required']) == set(schema['properties'])
     assert functions['send_message']['parameters']['properties']['reply_to']['type'] == ['string', 'null']
-    system, data = payload['messages']
     assert system['role'] == 'system' and '雨音とき' in system['content']
     assert '[[HANDOFF]]' not in system['content'] and '最後の user' not in system['content']
     context = json.loads(data['content'])
@@ -186,20 +209,99 @@ def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
     assert datetime.fromisoformat(rows[0]['timestamp']).tzinfo
     assert rows[1]['reactions'] == [{'emoji': '⛄', 'count': 1, 'me': False}]
     assert rows[2]['reply_to'] == '101' and rows[2]['content'] == 'にゃーん'
-    followup = requests[1]['messages']
-    assert followup[2] == {'role': 'assistant', 'content': None, 'tool_calls': first}
+
+
+@pytest.mark.parametrize('mention', [True, False])
+def test_openai_responses_to_discord_mixed_turn(tmp_path, mention):
+    """OpenAI's reasoning models only accept function tools on /responses."""
+    requests = mixed_turn(tmp_path, mention, 'https://api.openai.com/v1', responses_answer)
+    assert [path for path, _ in requests] == ['/v1/responses'] * 2
+    payload = requests[0][1]
+    assert payload['max_output_tokens'] == 2048
+    assert not {'messages', 'stream', 'max_tokens', 'max_completion_tokens'} & payload.keys()
+    assert all(t['type'] == 'function' and 'function' not in t for t in payload['tools'])
+    check_first_request(payload, {t['name']: t for t in payload['tools']}, *payload['input'])
+    followup = requests[1][1]['input']
+    assert followup[:2] == payload['input']
+    assert followup[2:5] == [
+        {'type': 'function_call', 'call_id': c['id'], **c['function']} for c in FIRST]
+    assert [i['call_id'] for i in followup[5:]] == ['1', '2', '3']
+    assert all(i['type'] == 'function_call_output' for i in followup[5:])
+    assert json.loads(followup[5]['output']) == {'sent': ['201']}
+
+
+@pytest.mark.parametrize('mention', [True, False])
+def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
+    """Other OpenAI-compatible endpoints keep the Chat Completions tool format."""
+    requests = mixed_turn(tmp_path, mention, 'https://llm.example/v1', chat_answer)
+    assert [path for path, _ in requests] == ['/v1/chat/completions'] * 2
+    payload = requests[0][1]
+    assert payload['stream'] is False
+    assert payload['max_tokens'] == 2048 and 'max_completion_tokens' not in payload
+    check_first_request(payload, {t['function']['name']: t['function'] for t in payload['tools']},
+                        *payload['messages'])
+    followup = requests[1][1]['messages']
+    assert followup[2] == {'role': 'assistant', 'content': None, 'tool_calls': FIRST}
     assert [m['tool_call_id'] for m in followup[3:]] == ['1', '2', '3']
     assert all(m['role'] == 'tool' for m in followup[3:])
     assert json.loads(followup[3]['content']) == {'sent': ['201']}
-    assert lookups == ['101', '102']
-    assert len(writes) == 3
-    assert writes[0]['content'] == 'なにかったの？'
-    assert writes[0]['message_reference'] == {
-        'channel_id': '123', 'message_id': '101', 'fail_if_not_exists': True}
-    assert writes[0]['allowed_mentions'] == {'parse': [], 'replied_user': mention}
-    assert 'message_reference' not in writes[1] and writes[1]['content'] == 'にゃーん'
-    assert writes[1]['allowed_mentions'] == {'parse': [], 'replied_user': False}
-    assert writes[2].endswith('/channels/123/messages/102/reactions/🥶/@me')
+
+
+def test_openai_text_requests_stay_on_chat_completions():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+
+    async def scenario():
+        async with OpenAICompatibleClient('mock', model='gpt-6.2-sol',
+                                           base_url='https://api.openai.com/v1',
+                                           transport=httpx.MockTransport(handler)) as llm:
+            return await llm.complete([{'role': 'user', 'content': 'x'}], max_tokens=64)
+
+    assert asyncio.run(scenario()) == 'ok'
+    path, payload = seen[0]
+    assert path == '/v1/chat/completions'
+    assert payload['max_completion_tokens'] == 64 and 'max_tokens' not in payload
+
+
+@pytest.mark.parametrize('body', [
+    {'status': 'incomplete', 'output': [response_item(send(1, 'cut'))]},
+    {'status': 'completed', 'output': [
+        response_item(END), {**response_item(send(1, 'cut')), 'status': 'incomplete'}]},
+    {'status': 'completed', 'output': [
+        {'type': 'message', 'content': [{'type': 'refusal', 'refusal': 'no'}]},
+        response_item(send(1, 'refused'))]},
+])
+def test_responses_truncation_or_refusal_runs_nothing(body):
+    async def scenario():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+        async with OpenAICompatibleClient('mock', base_url='https://api.openai.com/v1',
+                                           transport=transport) as llm:
+            return await llm.complete_with_tools([], tools=[])
+
+    assert asyncio.run(scenario()) == []
+
+
+def test_rejected_tool_request_logs_the_reason_but_no_dm_text(tmp_path, caplog):
+    client = Discord(post(103, 'ないしょの話'))
+    error = {'type': 'invalid_request_error', 'code': None, 'param': 'reasoning_effort',
+             'message': "function tools conflict with the default\n'reasoning_effort' for key-1"}
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda _: httpx.Response(400, json={'error': error}))
+        async with OpenAICompatibleClient('key-1', base_url='https://api.openai.com/v1',
+                                           transport=transport) as llm:
+            return await agent_for(tmp_path, client, llm).handle_message(
+                client.posts['103'], self_id='1')
+
+    with caplog.at_level('INFO', logger='diskit.agent'):
+        assert asyncio.run(scenario()) is None
+    assert ("(LLMError, code=400): type=invalid_request_error, param=reasoning_effort, "
+            "function tools conflict with the default 'reasoning_effort' for [redacted]") in caplog.text
+    assert 'sent=0 reactions=0 ended=False' in caplog.text
+    assert 'ないしょの話' not in caplog.text and 'key-1' not in caplog.text and not client.writes
 
 
 @pytest.mark.parametrize('batch', [[], [END], [END, react(1)], [react(1), END]])

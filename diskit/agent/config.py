@@ -177,7 +177,8 @@ class AgentConfig:
     stream : :class:`bool`, default=False
         Stream and edit text replies when actions are disabled.
     actions : :class:`bool` | None
-        Use Chat Completions function calls. Enabled by default for OpenAI.
+        Use function calls: the Responses API on OpenAI's own endpoint, Chat
+        Completions elsewhere. Enabled by default for OpenAI.
     send_messages, reactions : :class:`bool`
         Allow the corresponding Discord operations in action mode.
     burst_seconds : :class:`float`

@@ -194,7 +194,7 @@ diskit exportall --include-dm false -o "all/"
 
 #### 行動の選択
 
-OpenAI では既定で Function Calling を使います。相手の連投が 1.2 秒途切れたところで、直近の会話をまとめて読みます。受信した発言は判断のきっかけです。引用先やリアクション先は、話題のつながりからモデルが選びます。判断中に新着があれば、その時点で未実行の操作を取りやめ、新しい会話を読み直します。
+OpenAI では既定で Function Calling を使います。OpenAI API（`https://api.openai.com/v1`）では、行動判断だけを Responses API（`/v1/responses`）へ送ります。`gpt-6.2-sol` などの推論モデルが Chat Completions で関数を受け付けないためです。会話メモの要約、`--no-actions` の返信、ほかの OpenAI 互換エンドポイントは Chat Completions のままです。相手の連投が 1.2 秒途切れたところで、直近の会話をまとめて読みます。受信した発言は判断のきっかけです。引用先やリアクション先は、話題のつながりからモデルが選びます。判断中に新着があれば、その時点で未実行の操作を取りやめ、新しい会話を読み直します。
 
 | 関数 | 動作 |
 | --- | --- |
@@ -235,7 +235,7 @@ python -m diskit.agent --actions --channel-id 123 --proactive-channel-id 123 --p
 
 共通の[雨音とき](diskit/agent/amanetoki.md)は `diskit.agent.AMANETOKI_SYSTEM_PROMPT` からも使えます。`--system-prompt` / `--system-prompt-file` または `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE` で差し替えられます。CLI が環境変数に優先し、同じ指定元では UTF-8 ファイルを優先します。行動モードでは独自指定にも関数の使い方を追加します。同梱版では、書き手の確認や本人だけの返答を求められた場合に自動返信を見送ります。
 
-起動ログの `actions` と `proactive` でモードと声かけ対象を確認できます。`prompt=amanetoki-v2` は同梱版、`prompt=custom` は独自指定、`prompt=none` は人格指定なしです。CLI は標準エラーに起動のきっかけや送信数、リアクション数を出し、会話全文や API 入出力をローカルのログファイルには保存しません。実行環境や API 提供元の記録は別です。
+起動ログの `actions` と `proactive` でモードと声かけ対象を確認できます。`prompt=amanetoki-v2` は同梱版、`prompt=custom` は独自指定、`prompt=none` は人格指定なしです。CLI は標準エラーに起動のきっかけや送信数、リアクション数を出し、会話全文や API 入出力をローカルのログファイルには保存しません。API が行動判断のリクエストを拒否したときは、`DM action failed` の行に API が返したエラーの種類、対象の引数、説明文を出します。実行環境や API 提供元の記録は別です。Responses API の応答は、OpenAI 側の既定（`store`）に従って保存されます。
 
 #### DM の履歴とメモ
 
