@@ -9,9 +9,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 #: Google AI Studio's OpenAI-compatible endpoint.
-DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
-#: Default model requested for the response agent.
-DEFAULT_MODEL = 'gemma-4-26b-a4b-it'
+DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
+DEFAULT_BASE_URL = DEFAULT_GOOGLE_BASE_URL
+#: Default Google AI model.
+DEFAULT_GOOGLE_MODEL = 'gemma-4-26b-a4b-it'
+DEFAULT_MODEL = DEFAULT_GOOGLE_MODEL
+#: OpenAI's API endpoint and default model (used when OPENAI_API_KEY is set).
+DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+DEFAULT_OPENAI_MODEL = 'gpt-6.2-sol'
 DEFAULT_SYSTEM_PROMPT = ''
 #: Discord rejects messages longer than this.
 MAX_MESSAGE_LENGTH = 2000
@@ -44,12 +49,53 @@ def _optional_float(value: Any) -> float | None:
     return float(str(value).strip())
 
 
+def _clean_env(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _env(env: Mapping[str, str], *names: str, default: Any = None) -> Any:
     for name in names:
         value = env.get(name)
-        if value is not None and str(value) != '':
+        if value is not None and str(value).strip() != '':
             return value
     return default
+
+
+def _normalize_provider(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip().lower()
+    if text in ('', 'auto'):
+        return None
+    if text in ('openai', 'open_ai', 'gpt'):
+        return 'openai'
+    if text in ('google', 'google_ai', 'googleai', 'gemini', 'google-ai'):
+        return 'google'
+    raise ValueError(f'Unknown provider {value!r}: use auto, openai or google')
+
+
+def _google_value(value: str) -> bool:
+    lower = value.strip().lower()
+    return ('googleapis.com' in lower or 'generativelanguage' in lower
+            or lower == 'google')
+
+
+def _google_model(value: str) -> bool:
+    lower = value.strip().lower()
+    return 'gemma' in lower or 'gemini' in lower or lower == 'google'
+
+
+def _openai_value(value: str) -> bool:
+    lower = value.strip().lower()
+    return ('api.openai.com' in lower or 'openai.com' in lower or lower == 'openai')
+
+
+def _openai_model(value: str) -> bool:
+    lower = value.strip().lower()
+    return lower.startswith(('gpt-', 'gpt3', 'gpt4', 'chatgpt', 'o1', 'o3', 'o4', 'codex'))
 
 
 @dataclass
@@ -65,11 +111,17 @@ class AgentConfig:
     channel_id : :class:`str`
         The DM channel to watch and reply in.
     api_key : :class:`str`
-        Key for the OpenAI-compatible API (Google AI Studio by default).
-    model : :class:`str`, default='gemma-4-26b-a4b-it'
+        Key for the selected OpenAI-compatible provider.
+    model : :class:`str`
+        Model name; defaults to ``gpt-6.2-sol`` for OpenAI and
+        ``gemma-4-26b-a4b-it`` for Google AI.
     base_url : :class:`str`
         OpenAI-compatible base URL; ``/chat/completions`` is appended when
-        it is not already there.
+        it is not already there. Defaults to the selected provider's URL.
+    provider : :class:`str`, default='google'
+        ``'openai'`` or ``'google'``. :func:`build_config` prefers OpenAI
+        when ``OPENAI_API_KEY`` is present and falls back to Google AI when
+        it is missing (using ``GOOGLE_API_KEY`` / ``GEMINI_API_KEY``).
     stream : :class:`bool`, default=False
         Stream mode: send the reply on the first token and edit it as more
         tokens arrive.
@@ -100,8 +152,9 @@ class AgentConfig:
 
     channel_id: str
     api_key: str
-    model: str = DEFAULT_MODEL
-    base_url: str = DEFAULT_BASE_URL
+    model: str | None = None
+    base_url: str | None = None
+    provider: str = 'google'
     stream: bool = False
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     max_tokens: int | None = None
@@ -119,11 +172,106 @@ class AgentConfig:
 
     def __post_init__(self) -> None:
         self.channel_id = str(self.channel_id)
-        self.model = self.model or DEFAULT_MODEL
-        self.base_url = self.base_url or DEFAULT_BASE_URL
+        self.provider = (_normalize_provider(self.provider) or 'google')
+        self.api_key = str(self.api_key).strip()
+        self.model = self.model or (
+            DEFAULT_OPENAI_MODEL if self.provider == 'openai' else DEFAULT_GOOGLE_MODEL)
+        self.base_url = self.base_url or (
+            DEFAULT_OPENAI_BASE_URL if self.provider == 'openai' else DEFAULT_GOOGLE_BASE_URL)
         self.max_message_length = max(1, min(int(self.max_message_length), MAX_MESSAGE_LENGTH))
         self.typing_interval = max(0.01, float(self.typing_interval))
         self.edit_interval = max(0.0, float(self.edit_interval))
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> AgentConfig:
+        """Builds the config from environment variables only (no CLI)."""
+        return build_config([], env=env)
+
+
+def _resolve_provider_and_credentials(
+    args: argparse.Namespace,
+    source: Mapping[str, str],
+) -> tuple[str, str, str, str]:
+    openai_key = _clean_env(_env(source, 'OPENAI_API_KEY', 'OPENAI_KEY',
+                                 'RESPONSE_AGENT_OPENAI_API_KEY'))
+    google_key = _clean_env(_env(source, 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
+                                 'RESPONSE_AGENT_GOOGLE_API_KEY'))
+    generic_key = _clean_env(_env(source, 'RESPONSE_AGENT_API_KEY'))
+    cli_key = _clean_env(args.api_key) or generic_key
+
+    openai_base = _clean_env(_env(source, 'OPENAI_BASE_URL', 'OPENAI_API_BASE',
+                                  'RESPONSE_AGENT_OPENAI_BASE_URL'))
+    google_base = _clean_env(_env(source, 'GOOGLE_AI_BASE_URL', 'GEMINI_BASE_URL',
+                                  'RESPONSE_AGENT_GOOGLE_BASE_URL'))
+    generic_base = _clean_env(_env(source, 'RESPONSE_AGENT_BASE_URL'))
+    cli_base = _clean_env(args.base_url)
+
+    openai_model = _clean_env(_env(source, 'OPENAI_MODEL', 'RESPONSE_AGENT_OPENAI_MODEL'))
+    google_model = _clean_env(_env(source, 'GOOGLE_AI_MODEL', 'GEMINI_MODEL',
+                                   'RESPONSE_AGENT_GOOGLE_MODEL'))
+    generic_model = _clean_env(_env(source, 'RESPONSE_AGENT_MODEL'))
+    cli_model = _clean_env(args.model)
+
+    requested = (args.provider if getattr(args, 'provider', None) is not None
+                 else _env(source, 'RESPONSE_AGENT_PROVIDER', default='auto'))
+    provider = _normalize_provider(str(requested) if requested is not None else None)
+
+    base_hint = cli_base or openai_base or google_base or generic_base
+    model_hint = cli_model or openai_model or google_model or generic_model
+
+    if provider is None:
+        # OpenAI first whenever its key is configured; Google AI is the
+        # fallback only when no OpenAI key exists.
+        if openai_key:
+            provider = 'openai'
+        elif google_key:
+            provider = 'google'
+        elif cli_key:
+            if ((base_hint and _google_value(base_hint))
+                    or (model_hint and _google_model(model_hint))):
+                provider = 'google'
+            elif ((base_hint and _openai_value(base_hint))
+                  or (model_hint and _openai_model(model_hint))):
+                provider = 'openai'
+            else:
+                # Generic --api-key / RESPONSE_AGENT_API_KEY: OpenAI is the
+                # preferred provider unless Google was indicated explicitly.
+                provider = 'openai'
+        else:
+            provider = 'google'
+
+    if provider == 'openai':
+        api_key = cli_key or openai_key
+        if not api_key:
+            raise ValueError(
+                'OpenAI API key is required: set OPENAI_API_KEY (or pass --api-key), '
+                'or set GOOGLE_API_KEY / GEMINI_API_KEY to use Google AI instead.')
+        base_url = cli_base or openai_base or generic_base or DEFAULT_OPENAI_BASE_URL
+        model = cli_model or openai_model or generic_model or DEFAULT_OPENAI_MODEL
+        # Ignore a leftover Google URL/model from an older shared env file.
+        if (not cli_base and not openai_base and base_url
+                and _google_value(base_url)):
+            base_url = DEFAULT_OPENAI_BASE_URL
+        if (not cli_model and not openai_model and model
+                and _google_model(model)):
+            model = DEFAULT_OPENAI_MODEL
+    else:
+        api_key = cli_key or google_key
+        if not api_key:
+            raise ValueError(
+                'Google AI API key is required: set GOOGLE_API_KEY or GEMINI_API_KEY '
+                '(or pass --api-key), or set OPENAI_API_KEY to use OpenAI.')
+        base_url = cli_base or google_base or generic_base or DEFAULT_GOOGLE_BASE_URL
+        model = cli_model or google_model or generic_model or DEFAULT_GOOGLE_MODEL
+        # Ignore a leftover OpenAI URL/model from a shared env file.
+        if (not cli_base and not google_base and base_url
+                and _openai_value(base_url)):
+            base_url = DEFAULT_GOOGLE_BASE_URL
+        if (not cli_model and not google_model and model
+                and _openai_model(model)):
+            model = DEFAULT_GOOGLE_MODEL
+
+    return provider, api_key, base_url, model
 
 
 def build_config(
@@ -133,31 +281,41 @@ def build_config(
     """
     Builds an :class:`AgentConfig` from environment variables and CLI flags.
 
-    Command-line arguments win over environment variables. Required values
-    are ``DISCORD_CHANNEL_ID`` (or ``--channel-id``) and one of
-    ``GOOGLE_API_KEY`` / ``GEMINI_API_KEY`` / ``OPENAI_API_KEY`` (or
-    ``--api-key``). ``DISCORD_TOKEN`` is read by :class:`diskit.Client`.
+    Provider selection (OpenAI preferred):
+
+    * ``OPENAI_API_KEY`` set -> OpenAI (``https://api.openai.com/v1``,
+      ``OPENAI_BASE_URL`` / ``OPENAI_MODEL`` override its defaults, default
+      model ``gpt-6.2-sol``).
+    * Otherwise ``GOOGLE_API_KEY`` or ``GEMINI_API_KEY`` -> Google AI Studio
+      (``https://generativelanguage.googleapis.com/v1beta/openai``, default
+      model ``gemma-4-26b-a4b-it``).
+    * ``RESPONSE_AGENT_PROVIDER=openai|google`` or ``--provider`` forces one.
+    * ``OPENAI_API_KEY`` wins when both provider keys are present.
+
+    Command-line arguments win over environment variables.
     """
     source: Mapping[str, str] = os.environ if env is None else env
     parser = argparse.ArgumentParser(
         prog='diskit-response-agent',
         description='Reply to messages in one Discord DM with an OpenAI-compatible API '
-                    '(Google AI gemma-4-26b-a4b-it by default).',
+                    '(OpenAI when OPENAI_API_KEY is set, otherwise Google AI '
+                    'gemma-4-26b-a4b-it).',
     )
     parser.add_argument('--channel-id', default=_env(source, 'DISCORD_CHANNEL_ID',
                                                      'RESPONSE_AGENT_CHANNEL_ID',
                                                      'TARGET_CHANNEL_ID'),
                         help='DM channel id to watch (default: DISCORD_CHANNEL_ID)')
-    parser.add_argument('--api-key', default=_env(source, 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
-                                                  'RESPONSE_AGENT_API_KEY', 'OPENAI_API_KEY'),
-                        help='API key (default: GOOGLE_API_KEY / GEMINI_API_KEY)')
-    parser.add_argument('--model', default=_env(source, 'RESPONSE_AGENT_MODEL', 'GOOGLE_AI_MODEL',
-                                                default=DEFAULT_MODEL),
-                        help=f'OpenAI-compatible model (default: {DEFAULT_MODEL})')
-    parser.add_argument('--base-url', default=_env(source, 'RESPONSE_AGENT_BASE_URL',
-                                                   'GOOGLE_AI_BASE_URL', 'OPENAI_BASE_URL',
-                                                   default=DEFAULT_BASE_URL),
-                        help='OpenAI-compatible base URL (default: Google AI Studio)')
+    parser.add_argument('--api-key', default=None,
+                        help='API key; defaults to OPENAI_API_KEY (or GOOGLE_API_KEY / '
+                             'GEMINI_API_KEY when OpenAI is unavailable)')
+    parser.add_argument('--provider', default=None,
+                        help='auto, openai or google (default: RESPONSE_AGENT_PROVIDER or auto)')
+    parser.add_argument('--model', default=None,
+                        help='model name; default: OPENAI_MODEL / gpt-6.2-sol for OpenAI, '
+                             'GOOGLE_AI_MODEL / gemma-4-26b-a4b-it for Google AI')
+    parser.add_argument('--base-url', default=None,
+                        help='OpenAI-compatible base URL; defaults to OPENAI_BASE_URL / '
+                             'GOOGLE_AI_BASE_URL or the provider endpoint')
     parser.add_argument('--system-prompt', default=_env(source, 'RESPONSE_AGENT_SYSTEM_PROMPT',
                                                         default=DEFAULT_SYSTEM_PROMPT),
                         help='optional system message')
@@ -200,12 +358,15 @@ def build_config(
 
     args = parser.parse_args(argv)
 
-    channel_id = args.channel_id
+    channel_id = _clean_env(args.channel_id)
     if not channel_id:
         parser.error('channel id is required: set DISCORD_CHANNEL_ID or pass --channel-id')
-    api_key = args.api_key
-    if not api_key:
-        parser.error('API key is required: set GOOGLE_API_KEY / GEMINI_API_KEY or pass --api-key')
+
+    try:
+        provider, api_key, base_url, model = _resolve_provider_and_credentials(args, source)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     stream_env = _env(source, 'RESPONSE_AGENT_STREAM', 'STREAM_MODE')
     stream = args.stream if args.stream is not None else parse_bool(stream_env, default=False)
     mention_author = (args.mention_author if args.mention_author is not None
@@ -219,8 +380,9 @@ def build_config(
     return AgentConfig(
         channel_id=str(channel_id),
         api_key=str(api_key),
-        model=str(args.model),
-        base_url=str(args.base_url),
+        model=str(model),
+        base_url=str(base_url),
+        provider=provider,
         stream=bool(stream),
         system_prompt=system_prompt,
         max_tokens=args.max_tokens,

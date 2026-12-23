@@ -37,4 +37,11 @@ from .message import Attachment, Embed, Message, MessageReference, Poll, Reactio
 from .settings_proto import CustomStatus, StatusSettings
 from .user import ClientUser, Member, Profile, Relationship, User
 from .utils import Result, generate_nonce, snowflake_time
-from .agent import AgentConfig, LLMError, OpenAICompatibleClient, ResponseAgent
+from .agent import (
+    AgentConfig,
+    LLMError,
+    OpenAICompatibleClient,
+    ResponseAgent,
+    ThoughtFilter,
+    strip_thoughts,
+)

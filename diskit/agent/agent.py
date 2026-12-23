@@ -16,6 +16,7 @@ from ..client.client import Client
 from ..message import Message
 from .config import AgentConfig
 from .llm import OpenAICompatibleClient
+from .thought import ThoughtFilter, strip_thoughts
 
 logger = logging.getLogger('diskit.agent')
 
@@ -122,7 +123,8 @@ class ResponseAgent:
         return [text[i:i + limit] for i in range(0, len(text), limit)]
 
     async def _send_answer(self, target: Message, answer: str) -> Message | None:
-        if not answer or not answer.strip():
+        answer = strip_thoughts(answer).strip()
+        if not answer:
             return None
         chunks = self._split(answer)
         first: Message | None = None
@@ -139,11 +141,18 @@ class ResponseAgent:
         last_edit = 0.0
         limit = self.config.max_message_length
         interval = self.config.edit_interval
+        thought_filter = ThoughtFilter()
 
         async def flush(force: bool) -> None:
-            nonlocal last_edit
+            nonlocal content, last_edit
             if not content.strip():
+                if not sent:
+                    # Drop whitespace/newlines that only separated a hidden
+                    # thought block from the answer.
+                    content = ''
                 return
+            if not sent:
+                content = content.lstrip()
             segments = self._split(content)
             now = time.monotonic()
 
@@ -176,7 +185,13 @@ class ResponseAgent:
         async for token in stream:
             if not token:
                 continue
-            content += token
+            visible = thought_filter.feed(token)
+            if visible:
+                content += visible
+                await flush(False)
+        tail = thought_filter.flush()
+        if tail:
+            content += tail
             await flush(False)
         await flush(True)
         return sent[0] if sent else None

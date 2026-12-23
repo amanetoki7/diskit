@@ -79,6 +79,34 @@ def _data_uri(image: str | bytes | None) -> str | None:
     return f'data:{mime};base64,{base64.b64encode(data).decode("ascii")}'
 
 
+def _normalize_token(value: Any) -> str | None:
+    """
+    Cleans up a token copied from the browser or an env file.
+
+    Tokens themselves contain no whitespace, quotes or prefixes, so common
+    copy/paste accidents (``Bearer ...``, ``Authorization: ...``, quotes,
+    ``export DISCORD_TOKEN=...``, CRLF from a Windows-edited env file) can be
+    removed safely instead of making every request fail with 4004/401.
+    """
+    if value is None:
+        return None
+    token = str(value).strip().lstrip('\ufeff')
+    if not token:
+        return None
+    if token.lower().startswith('export '):
+        token = token[7:].strip()
+    if token.startswith('DISCORD_TOKEN='):
+        token = token.split('=', 1)[1].strip()
+    if token.lower().startswith('authorization:'):
+        token = token.split(':', 1)[1].strip()
+    token = token.strip().strip('"\'')
+    if token.lower().startswith('bearer '):
+        token = token[7:].strip()
+    token = token.strip().strip('"\'')
+    token = ''.join(token.split())
+    return token or None
+
+
 def _prepare_files(files) -> list[tuple[str, bytes, str]]:
     """
     Normalises the `files` argument into ``(filename, bytes, content_type)``.
@@ -175,7 +203,8 @@ class Client:
         self.language = language
         self.timezone = timezone
         self.proxy = proxy
-        self._token: str | None = token or os.environ.get(TOKEN_ENV) or None
+        raw_token = token if token not in (None, '') else os.environ.get(TOKEN_ENV)
+        self._token: str | None = _normalize_token(raw_token)
         self._user_agent = user_agent or USER_AGENT
         self._build_number = build_number or CLIENT_BUILD_NUMBER
         self._totp_secret = totp_secret
@@ -213,7 +242,7 @@ class Client:
         """
         Replaces the token. Also clears the cached ``/users/@me``.
         """
-        self._token = token.strip() if token else None
+        self._token = _normalize_token(token)
         self._me = None
         self._mfa_token = None
 

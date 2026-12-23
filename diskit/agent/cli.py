@@ -9,6 +9,7 @@ import signal
 import sys
 
 from ..client.client import Client
+from ..errors import DiscordException, InvalidToken
 from .agent import ResponseAgent
 from .config import AgentConfig, build_config
 
@@ -79,6 +80,19 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run_with_signals(config))
     except KeyboardInterrupt:
         return 130
+    except InvalidToken as exc:
+        print(
+            f'diskit-response-agent: Discord rejected the token ({exc}).\n'
+            'Set DISCORD_TOKEN to the raw authorization value copied from a fresh '
+            'browser session (discord.com/api/v9): no "Bearer " prefix, quotes, '
+            'newlines or "export DISCORD_TOKEN=" prefix. Tokens are rotated when '
+            'you log out or change the password, so copy a fresh one.',
+            file=sys.stderr,
+        )
+        return 2
+    except DiscordException as exc:
+        logging.getLogger('diskit.agent').error('agent stopped: %s', exc)
+        return 1
     except Exception as exc:
         logging.getLogger('diskit.agent').exception('agent stopped: %s', exc)
         return 1

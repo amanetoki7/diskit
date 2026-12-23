@@ -13,12 +13,15 @@ The pieces are split so each can be used and tested on its own:
 from .agent import ResponseAgent
 from .config import AgentConfig, build_config, parse_bool
 from .llm import LLMError, OpenAICompatibleClient
+from .thought import ThoughtFilter, strip_thoughts
 
 __all__ = [
     'AgentConfig',
     'LLMError',
     'OpenAICompatibleClient',
     'ResponseAgent',
+    'ThoughtFilter',
     'build_config',
     'parse_bool',
+    'strip_thoughts',
 ]

@@ -33,6 +33,161 @@ def test_build_config_defaults_to_google_ai_gemma():
     assert config.stream is True
 
 
+def test_build_config_prefers_openai_when_both_keys_exist():
+    env = {
+        'DISCORD_CHANNEL_ID': '123',
+        'OPENAI_API_KEY': 'sk-test',
+        'GOOGLE_API_KEY': 'google-test',
+        'GEMINI_API_KEY': 'gemini-test',
+    }
+    config = agent_config.build_config([], env=env)
+    assert config.provider == 'openai'
+    assert config.api_key == 'sk-test'
+    assert config.model == 'gpt-6.2-sol'
+    assert config.base_url == 'https://api.openai.com/v1'
+
+    # Only a Google key -> Google AI fallback.
+    google_env = {'DISCORD_CHANNEL_ID': '123', 'GOOGLE_API_KEY': 'google-test'}
+    config = agent_config.build_config([], env=google_env)
+    assert config.provider == 'google'
+    assert config.api_key == 'google-test'
+    assert config.model == 'gemma-4-26b-a4b-it'
+    assert config.base_url == (
+        'https://generativelanguage.googleapis.com/v1beta/openai')
+
+    # An old shared env file with Google URL/model still uses OpenAI
+    # defaults once OPENAI_API_KEY is added.
+    mixed_env = {
+        'DISCORD_CHANNEL_ID': '123',
+        'OPENAI_API_KEY': 'sk-test',
+        'RESPONSE_AGENT_BASE_URL': 'https://generativelanguage.googleapis.com/v1beta/openai',
+        'RESPONSE_AGENT_MODEL': 'gemma-4-26b-a4b-it',
+    }
+    config = agent_config.build_config([], env=mixed_env)
+    assert config.provider == 'openai'
+    assert config.base_url == 'https://api.openai.com/v1'
+    assert config.model == 'gpt-6.2-sol'
+
+    # Provider-specific overrides work and an explicit provider wins.
+    override_env = {
+        'DISCORD_CHANNEL_ID': '123',
+        'OPENAI_API_KEY': 'sk-test',
+        'GOOGLE_API_KEY': 'google-test',
+        'OPENAI_MODEL': 'gpt-custom',
+        'OPENAI_BASE_URL': 'https://proxy.example/v1',
+    }
+    config = agent_config.build_config([], env=override_env)
+    assert config.model == 'gpt-custom'
+    assert config.base_url == 'https://proxy.example/v1'
+    config = agent_config.build_config(['--provider', 'google'], env=override_env)
+    assert config.provider == 'google' and config.api_key == 'google-test'
+    assert config.model == 'gemma-4-26b-a4b-it'
+
+    direct = AgentConfig(channel_id='1', api_key='sk', provider='openai')
+    assert direct.model == 'gpt-6.2-sol'
+    assert direct.base_url == 'https://api.openai.com/v1'
+
+
+def test_thought_filter_strips_blocks_and_spans_chunks():
+    from diskit.agent import ThoughtFilter, strip_thoughts
+
+    assert strip_thoughts('<thought>secret</thought>Hello') == 'Hello'
+    assert strip_thoughts('a<thought>x</thought>b<thought>y</thought>c') == 'abc'
+    assert strip_thoughts('<thought>cut off') == ''
+    assert strip_thoughts('</thought>visible') == 'visible'
+
+    filter_ = ThoughtFilter()
+    out = ''
+    for chunk in ['<tho', 'ught>hid', 'den</tho', 'ught>', '\n\nHel', 'lo']:
+        out += filter_.feed(chunk)
+    assert filter_.thinking is False
+    assert out == '\n\nHello'
+    assert (out + filter_.flush()) == '\n\nHello'
+
+
+def test_thought_filter_sets_thinking_state_while_inside_block():
+    from diskit.agent import ThoughtFilter
+
+    filter_ = ThoughtFilter()
+    assert filter_.feed('<thought>') == ''
+    assert filter_.thinking is True
+    assert filter_.feed('still thinking') == ''
+    assert filter_.thinking is True
+    assert filter_.feed('</thought>') == ''
+    assert filter_.thinking is False
+    assert filter_.feed('Answer') == 'Answer'
+
+
+def test_agent_non_stream_and_stream_hide_thoughts():
+    llm = FakeLLM(answer='<thought>hidden</thought>Visible')
+    discord = FakeClient()
+    config = AgentConfig(channel_id='123', api_key='k', typing_interval=60)
+    agent = ResponseAgent(discord, config, llm=llm)
+    run(agent.handle_message(make_target(), self_id='1'))
+    assert [content for content, _, _ in discord.sent] == ['Visible']
+
+    events = []
+    stream_llm = FakeLLM(
+        tokens=['<tho', 'ught>secret ', 'plan</tho', 'ught>', '\n\nHel', 'lo'],
+        events=events)
+    discord = FakeClient(events=events)
+    config = AgentConfig(channel_id='123', api_key='k', stream=True,
+                         edit_interval=0.0, typing_interval=60)
+    agent = ResponseAgent(discord, config, llm=stream_llm)
+    target = make_target()
+    run(agent.handle_message(target, self_id='1'))
+    assert discord.sent[0][0] == 'Hel'
+    assert discord.sent[0][1]['reply_to'] is target
+    assert [content for _, content in discord.edits] == ['Hello']
+    assert all('thought' not in content and 'secret' not in content
+               for content, _, _ in discord.sent)
+    assert all('thought' not in content and 'secret' not in content
+               for _, content in discord.edits)
+    first_send = next(i for i, event in enumerate(events) if event[0] == 'send')
+    assert events[first_send] == ('send', 'Hel', True)
+
+
+def test_agent_keeps_typing_during_thought_block():
+    class ThinkingLLM(FakeLLM):
+        async def stream(self, messages, **kwargs):
+            self.events.append(('token', '<thought>'))
+            yield '<thought>'
+            for token in ['think', 'ing', ' more']:
+                await asyncio.sleep(0.03)
+                self.events.append(('token', token))
+                yield token
+            await asyncio.sleep(0.03)
+            self.events.append(('token', '</thought>'))
+            yield '</thought>'
+            self.events.append(('token', 'Answer'))
+            yield 'Answer'
+
+    events = []
+    llm = ThinkingLLM(events=events)
+    discord = FakeClient(events=events)
+    config = AgentConfig(channel_id='123', api_key='k', stream=True,
+                         typing_interval=0.02, edit_interval=0.0)
+    agent = ResponseAgent(discord, config, llm=llm)
+    run(agent.handle_message(make_target(), self_id='1'))
+    send_index = next(i for i, event in enumerate(events)
+                      if event[0] == 'send' and event[1] == 'Answer')
+    typing_during_thought = [
+        event for event in events[:send_index] if event == ('typing', '123')]
+    assert len(typing_during_thought) >= 2
+    assert discord.sent[0][0] == 'Answer'
+
+
+def test_client_normalizes_copied_tokens(monkeypatch):
+    assert Client('ja', token='  "Bearer abc.def.ghi"\r\n').token == 'abc.def.ghi'
+    assert Client('ja', token="export DISCORD_TOKEN='abc.def.ghi'").token == 'abc.def.ghi'
+    assert Client('ja', token='Authorization: Bearer abc.def.ghi').token == 'abc.def.ghi'
+    monkeypatch.setenv('DISCORD_TOKEN', '  abc.def.ghi\r\n')
+    assert Client('ja').token == 'abc.def.ghi'
+    client = Client('ja', token='x')
+    client.set_token(' Bearer "new.token.value" ')
+    assert client.token == 'new.token.value'
+
+
 def test_openai_compatible_client_non_stream_and_sse_stream():
     seen = []
 
