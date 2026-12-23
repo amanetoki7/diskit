@@ -177,41 +177,46 @@ def build_super_properties(
     os_name: str = 'Windows',
     os_version: str = '10',
     browser: str = 'Chrome',
+    device_model_name: str = '',
     launch_id: str | None = None,
-    launch_signature: str | None = None,
-    heartbeat_session_id: str | None = None,
-    app_state: str = 'focused',
     referrer: str = '',
-    referring_domain: str = ''
+    referring_domain: str = '',
+    search_engine: str = '',
+    installation_id: str | None = None,
+    is_fast_connect: bool = False,
+    **legacy: Any
 ) -> dict:
     """
     The ``x-super-properties`` / IDENTIFY ``properties`` object.
 
-    Mirrors what the web client sent on 2026-10-13, key for key and in the
-    same order. The three uuid fields identify one browser launch; a client
-    generates them once and keeps them for its lifetime, since changing them
-    on every request is itself a tell.
+    Mirrors what the web client sent on 2026-12-23, key for key. The uuid
+    fields identify one browser launch; a client generates them once and
+    keeps them for its lifetime, since changing them on every request is
+    itself a tell. Older keyword arguments (``launch_signature``,
+    ``heartbeat_session_id``, ``app_state``) are accepted and ignored: the
+    current client no longer puts them in this blob.
     """
     return {
         'os': os_name,
         'browser': browser,
         'device': '',
         'system_locale': locale,
+        'device_model_name': device_model_name,
         'has_client_mods': False,
         'browser_user_agent': user_agent,
         'browser_version': browser_version,
         'os_version': os_version,
         'referrer': referrer,
         'referring_domain': referring_domain,
+        'search_engine': search_engine,
         'referrer_current': '',
         'referring_domain_current': '',
         'release_channel': RELEASE_CHANNEL,
         'client_build_number': build_number,
         'client_event_source': None,
         'client_launch_id': launch_id or str(uuid.uuid4()),
-        'launch_signature': launch_signature or str(uuid.uuid4()),
-        'client_heartbeat_session_id': heartbeat_session_id or str(uuid.uuid4()),
-        'client_app_state': app_state,
+        'is_fast_connect': is_fast_connect,
+        'installation_id': installation_id or f'{uuid.uuid4().int % 10**19}.{uuid.uuid4()}',
     }
 
 

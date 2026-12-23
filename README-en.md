@@ -131,6 +131,55 @@ diskit get sessions                             # what each connected session br
 
 `set` and `rm` save the protobuf settings like the web client. Other people see presence, though: reload the official client, or pass `--hold` to keep `diskit` connected and showing it (Ctrl+C to stop).
 
+### Chat export (DiscordChatExporter-compatible)
+
+The same commands and options as [DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)'s CLI, producing HTML (dark / light), TXT, CSV and JSON. The JSON schema, CSV columns, file naming, template tokens and `--filter` grammar follow DCE's, so tools that read DCE exports (chat-analytics, DiscordChatExporter-frontend) read these too.
+
+```bash
+diskit guide                                      # how to get the token and IDs
+diskit guilds                                     # servers (DMs are the pseudo-server with id 0)
+diskit channels -g <server id> --include-threads all
+diskit dm
+
+diskit export -c <channel id>                                   # HTML (dark)
+diskit export -c <channel id> -f Json -o "exports/"             # directory paths end with a slash
+diskit export -c <id1> <id2> -f Csv -o "exports/%G/%T/%C.csv"   # template tokens
+diskit export -c <channel id> --after 2024-01-01 --before "2024-02-01 12:00"
+diskit export -c <channel id> -p 1000                           # partition every 1000 messages (or 10mb)
+diskit export -c <channel id> --filter "from:alice has:image"
+diskit export -c <channel id> --media --reuse-media             # download attachments, avatars...
+diskit exportguild -g <server id> --include-threads all --parallel 3
+diskit exportdm -f Json -o "dm/"
+diskit exportall --include-dm false -o "all/"
+```
+
+Options: `-o/--output`, `-f/--format` (PlainText / HtmlDark / HtmlLight / Csv / Json), `--after` / `--before` (date or message id), `-p/--partition`, `--include-threads none|active|all`, `--filter`, `--parallel`, `--reverse`, `--markdown false`, `--media` / `--reuse-media` / `--media-dir`, `--locale`, `--utc`, `-t/--token`. Template tokens: `%g %G` (server id / name), `%t %T` (category), `%c %C` (channel), `%p %P` (positions), `%a %b` (date range), `%d` (today), `%%`.
+
+Filters combine `from:name`, `mentions:name`, `reaction:emoji`, `has:link|embed|file|video|image|sound|pin|invite`, words (`"quoted phrase"`), `|` (or), `&` (and, as is a space), `-x` / `~x` (not) and `( )`.
+
+Threads are listed through the search endpoint a user account can use (`/channels/{id}/threads/search`). Like DCE, the JSON format also fetches who reacted to each message, so channels with many reactions mean many requests and big files (CSV / TXT / HTML keep only the counts). From Python, `diskit.export.export_channels()` does the same.
+
+### DM response agent (`diskit.agent`)
+
+Replies to messages in one DM channel through an OpenAI-compatible API, using Google AI Studio's `gemma-4-26b-a4b-it` by default.
+
+- Shows a typing indicator before calling the API and keeps refreshing it while generating.
+- Sends the answer as a reply to the incoming message.
+- `RESPONSE_AGENT_STREAM=true` (`--stream`) sends the reply on the first token and edits it as tokens arrive.
+- Long answers are split at Discord's 2000-character limit.
+
+```bash
+export DISCORD_TOKEN='...'
+export DISCORD_CHANNEL_ID='DM channel id'
+export GOOGLE_API_KEY='...'
+python -m diskit.agent --stream
+# or: diskit-response-agent --channel-id DM_CHANNEL_ID --api-key KEY
+```
+
+Environment variables: `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID` (or `--channel-id`), `GOOGLE_API_KEY` / `GEMINI_API_KEY` (or `--api-key`), `RESPONSE_AGENT_BASE_URL` (default `https://generativelanguage.googleapis.com/v1beta/openai`), `RESPONSE_AGENT_MODEL` (default `gemma-4-26b-a4b-it`), `RESPONSE_AGENT_STREAM`, `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`, `RESPONSE_AGENT_MAX_TOKENS`, `RESPONSE_AGENT_TEMPERATURE`, `RESPONSE_AGENT_TYPING_INTERVAL` (default 8 s), `RESPONSE_AGENT_EDIT_INTERVAL` (default 0.8 s).
+
+systemd files are in [`deploy/`](deploy): install `deploy/diskit-response-agent.service` to `/etc/systemd/system/`, copy `deploy/diskit-response-agent.env.example` to `/etc/diskit-response-agent.env` (mode 600) and fill it in, then `sudo systemctl enable --now diskit-response-agent`. The unit assumes the repository and virtualenv are under `/opt/diskit` and runs as the `diskit` user.
+
 ## Features
 
 - **No bot token** - same endpoints, same headers as the web client.
@@ -146,11 +195,11 @@ diskit get sessions                             # what each connected session br
 
 ## How it was built
 
-From a HAR capture of the web client (2026-10-13):
+From a HAR capture of the web client (2026-12-23):
 
 - **REST** - `https://discord.com/api/v9`; `authorization` is the raw token (no `Bearer`); `x-super-properties` (base64 browser fingerprint), `x-discord-locale`, `x-discord-timezone`, `x-debug-options`, the `sec-ch-ua` family and `referer: https://discord.com/channels/@me` are sent as the browser sends them. The user agent and the fingerprint are generated from one source, so they never disagree.
 - **Gateway** - `wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream`; HELLO → IDENTIFY (`capabilities: 1767421`, same `properties`) → READY; heartbeat every 41.25 s; a single zlib stream split on `00 00 ff ff`.
-- **Build number** - `CLIENT_BUILD_NUMBER` in `diskit/constants.py` (634304 at capture time); override with `Client(build_number=...)`.
+- **Build number** - `CLIENT_BUILD_NUMBER` in `diskit/constants.py` (700444 at capture time); override with `Client(build_number=...)`.
 - **Status / custom status (protobuf)** - the web client stores settings as protobuf, not JSON (`PATCH /users/@me/settings-proto/1`, body a base64 `PreloadedUserSettings`). Captures (2026-10-14, 18 PATCHes) of the custom status, its emoji, the online state and the state's timer being changed showed it sends only field 11 (status / custom_status / show_current_game / state expiry / state change time) and clears by omitting the custom status. The emoji travels inside `CustomStatus` as the unicode string (`❤️`) or a custom emoji's id and name. `diskit/settings_proto.py` is a dependency-free encoder for that section; the tests reproduce the captured bytes exactly. `set_custom_status()` also sends the gateway op 3, so the pair of requests is the same as the browser's. Verified live (set, read back, clear). The legacy JSON `/users/@me/settings` keeps reporting `custom_status: null`, so read it with `get_status_settings()` too.
   Note that **what others see is presence, not the stored value**: it shows only while a connected session broadcasts it (op 3). `set_custom_status()` does that while a diskit gateway session is open, and it stops when the script exits; the official clients start broadcasting the stored value on their next connect (restart the app / reload the tab) and, as measured, do not re-broadcast a change made from another device.
 
@@ -177,6 +226,7 @@ python -m pytest tests
 
 - **[d60/twikit](https://github.com/d60/twikit)** - the `Client` / `Result` / model design.
 - **[discord-userdoccers](https://github.com/discord-userdoccers/discord-userdoccers)** - unofficial documentation of the user API.
+- **[Tyrrrz/DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)** ([@Tyrrrz](https://github.com/Tyrrrz)) - the export commands, output formats (HTML styling, JSON schema, CSV, TXT), file naming, filter grammar and the thread / message fetching procedures were read from this MIT-licensed project and ported to Python.
 
 ## Disclaimer
 

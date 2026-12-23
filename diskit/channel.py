@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .constants import DOMAIN, ChannelType
 from .user import User
@@ -208,9 +208,23 @@ class Channel:
     async def get_pins(self) -> list[Message]:
         return await self._client.get_pinned_messages(self.id)
 
-    async def typing(self):
-        """Shows the typing indicator for about ten seconds."""
+    async def typing(self) -> dict | None:
+        """Shows the typing indicator for about ten seconds.
+
+        Returns the endpoint's slowmode info (``message_send_cooldown_ms``,
+        ``thread_create_cooldown_ms``), or None on an empty 204 answer.
+        """
         return await self._client.trigger_typing(self.id)
+
+    send_typing = typing
+
+    async def reply(self, message_id: Any = None, content: str | None = None, *,
+                    reply_to: Any = None, **kwargs) -> Message:
+        """Replies to a message in this channel via :func:`Client.send_message`."""
+        if reply_to is not None and content is None and message_id is not None:
+            content, message_id = message_id, reply_to
+        target = reply_to if reply_to is not None else message_id
+        return await self._client.send_message(self.id, content, reply_to=target, **kwargs)
 
     async def ack(self, message_id: str | None = None):
         """Marks the channel read up to `message_id` (default: the last message)."""

@@ -21,7 +21,10 @@ setup(
         'websockets>=11',
     ],
     entry_points={
-        'console_scripts': ['diskit=diskit.cli:main'],
+        'console_scripts': [
+            'diskit=diskit.cli:main',
+            'diskit-response-agent=diskit.agent.cli:main',
+        ],
     },
     python_requires='>=3.10',
     description=(

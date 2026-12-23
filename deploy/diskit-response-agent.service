@@ -1,0 +1,32 @@
+[Unit]
+Description=diskit Discord DM response agent (OpenAI-compatible / Google AI)
+Documentation=https://github.com/amanetoki7/diskit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=diskit
+Group=diskit
+WorkingDirectory=/opt/diskit
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/diskit-response-agent.env
+ExecStart=/opt/diskit/.venv/bin/python -m diskit.agent
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Keep the service account unprivileged and the host read-only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

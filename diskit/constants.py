@@ -2,7 +2,7 @@
 Constants shared by the client and the gateway.
 
 The fingerprint values (build number, user agent, capabilities) were taken
-from a capture of the official web client on 2026-10-13. Discord does not
+from a capture of the official web client on 2026-12-23. Discord does not
 reject requests whose build number lags behind, but it does flag clients that
 send a user agent and a ``x-super-properties`` blob that disagree with each
 other, so the two are kept together here and generated from one place.
@@ -25,9 +25,9 @@ TOKEN_ENV = 'DISCORD_TOKEN'
 #: Snowflake epoch (2015-01-01T00:00:00Z) in milliseconds.
 DISCORD_EPOCH = 1420070400000
 
-# Browser fingerprint of the official web client, captured 2026-10-13.
-CLIENT_BUILD_NUMBER = 634304
-BROWSER_VERSION = '155.0.0.0'
+# Browser fingerprint of the official web client, captured 2026-12-23.
+CLIENT_BUILD_NUMBER = 700444
+BROWSER_VERSION = '159.0.0.0'
 USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     f'(KHTML, like Gecko) Chrome/{BROWSER_VERSION.split(".")[0]}.0.0.0 '
@@ -36,7 +36,7 @@ USER_AGENT = (
 SEC_CH_UA = (
     f'"Google Chrome";v="{BROWSER_VERSION.split(".")[0]}", '
     f'"Chromium";v="{BROWSER_VERSION.split(".")[0]}", '
-    '"Not(A:Brand";v="24"'
+    '"Not/A)Brand";v="8"'
 )
 RELEASE_CHANNEL = 'stable'
 

@@ -175,10 +175,22 @@ def build_parser() -> argparse.ArgumentParser:
         prog='diskit',
         description='Drive your Discord account from the shell (token from DISCORD_TOKEN).')
     parser.add_argument('--version', action='version', version=f'diskit {__version__}')
-    parser.add_argument('--token', help='account token (default: the DISCORD_TOKEN environment variable)')
-    parser.add_argument('--locale', default='en-US', help='x-discord-locale to send (default: en-US)')
+    parser.add_argument('--token', dest='global_token',
+                        help='account token (default: the DISCORD_TOKEN environment variable)')
+    parser.add_argument('--locale', dest='client_locale', default='en-US',
+                        help='x-discord-locale to send (default: en-US)')
     parser.add_argument('--timezone', default='UTC', help='x-discord-timezone to send (default: UTC)')
-    commands = parser.add_subparsers(dest='command', required=True, metavar='{set,get,rm}')
+    commands = parser.add_subparsers(
+        dest='command', required=True,
+        metavar='{set,get,rm,guilds,channels,dm,export,exportguild,exportdm,exportall,guide}')
+
+    # DiscordChatExporter-compatible commands take the token after the
+    # command too (`diskit export -t TOKEN -c ID`), so they share this parent.
+    token_parent = argparse.ArgumentParser(add_help=False)
+    token_parent.add_argument('-t', '--token', dest='token', default=None,
+                              help='account token (default: the DISCORD_TOKEN environment variable)')
+    from .export.cli import add_commands
+    add_commands(commands, token_parent)
 
     set_parser = commands.add_parser('set', help='change the status or the custom status')
     set_targets = set_parser.add_subparsers(dest='target', required=True, metavar='{status,state}')
@@ -212,9 +224,14 @@ def build_parser() -> argparse.ArgumentParser:
 async def run(args: argparse.Namespace, client: Client | None = None) -> int:
     """Executes a parsed command; returns the exit code. Output is JSON on stdout."""
     own_client = client is None
+    token = getattr(args, 'token', None) or getattr(args, 'global_token', None)
     if client is None:
-        client = Client(args.locale, args.token, timezone=args.timezone)
+        client = Client(getattr(args, 'client_locale', 'en-US'), token, timezone=args.timezone)
     try:
+        from .export.cli import EXPORT_COMMANDS, run_command as run_export_command
+        if args.command in EXPORT_COMMANDS:
+            return await run_export_command(args, client)
+
         if args.command == 'get':
             if args.target == 'sessions':
                 _emit(await get_sessions(client))

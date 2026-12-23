@@ -88,7 +88,7 @@ def test_post_sends_compact_json_and_origin():
     assert body['content'] == 'hi' and body['tts'] is False
     assert body['nonce'].isdigit()
     assert body['flags'] == 4096
-    assert body['message_reference'] == {'channel_id': '5', 'message_id': '9', 'type': 0, 'fail_if_not_exists': False}
+    assert body['message_reference'] == {'channel_id': '5', 'message_id': '9'}
     assert body['allowed_mentions']['replied_user'] is False
 
 

@@ -8,7 +8,7 @@ the big READY dump (every guild, DM and relationship of the account) all
 come through here, which is why the web client makes only a handful of HTTP
 calls after loading.
 
-Protocol, as measured on 2026-10-13 against
+Protocol, as measured on 2026-12-23 against
 ``wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream``:
 
 1. Server sends HELLO (op 10) with ``heartbeat_interval`` (41250 ms).

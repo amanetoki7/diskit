@@ -160,6 +160,55 @@ diskit get sessions                                 # 接続中の各セッシ�
 
 `set` と `rm` は Web 版と同じく protobuf の設定を保存します。ただし他人に見えるのはプレゼンスなので、公式クライアントを再読み込みするか、`--hold` を付けて `diskit` 自身を接続したままにしてください（Ctrl+C で終了）。
 
+### チャットのエクスポート（DiscordChatExporter 互換）
+
+[DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)（DCE）の CLI と同じコマンド名・オプション名で、チャット履歴をファイルに書き出せます。出力形式は HTML（ダーク / ライト）、TXT、CSV、JSON で、JSON のスキーマ・CSV の列・ファイル名の付け方・テンプレートトークン・`--filter` の文法も DCE に合わせてあるので、DCE の出力を読むツール（chat-analytics など）にそのまま渡せます。
+
+```bash
+diskit guide                                    # トークンと ID の取り方
+diskit guilds                                   # 参加サーバー一覧（DM は ID 0 の疑似サーバー）
+diskit channels -g <サーバーID> --include-threads all   # チャンネル一覧（スレッド付き）
+diskit dm                                       # DM チャンネル一覧
+
+diskit export -c <チャンネルID>                                  # HTML（ダーク）で書き出す
+diskit export -c <チャンネルID> -f Json -o "exports/"            # JSON、ディレクトリ指定（末尾のスラッシュ必須）
+diskit export -c <ID1> <ID2> -f Csv -o "exports/%G/%T/%C.csv"    # 複数チャンネル、テンプレートで命名
+diskit export -c <チャンネルID> --after 2024-01-01 --before "2024-02-01 12:00"
+diskit export -c <チャンネルID> -p 1000                          # 1000 件ごとに分割（10mb などサイズ指定も可）
+diskit export -c <チャンネルID> --filter "from:alice has:image"  # 絞り込み
+diskit export -c <チャンネルID> --media --reuse-media             # 添付・アイコンも一緒に保存
+diskit exportguild -g <サーバーID> --include-threads all --parallel 3
+diskit exportdm -f Json -o "dm/"
+diskit exportall --include-dm false -o "all/"
+```
+
+主なオプション: `-o/--output`、`-f/--format`（PlainText / HtmlDark / HtmlLight / Csv / Json）、`--after` / `--before`（日付またはメッセージ ID）、`-p/--partition`、`--include-threads none|active|all`、`--filter`、`--parallel`、`--reverse`、`--markdown false`、`--media` / `--reuse-media` / `--media-dir`、`--locale ja-JP`、`--utc`、`-t/--token`。テンプレートトークンは `%g %G`（サーバー ID / 名前）、`%t %T`（カテゴリ）、`%c %C`（チャンネル）、`%p %P`（位置）、`%a %b`（期間）、`%d`（今日）、`%%`。
+
+フィルタは `from:名前`、`mentions:名前`、`reaction:絵文字`、`has:link|embed|file|video|image|sound|pin|invite`、単語（`"引用で句"`）、`|`（または）、`&`（かつ、空白でも同じ）、`-x` / `~x`（否定）、`( )`（グループ）を組み合わせます。
+
+スレッド一覧は、ユーザーアカウントでも使える検索エンドポイント（`/channels/{id}/threads/search`）経由で取得します。JSON 形式は DCE と同じく各リアクションの「誰が押したか」まで取得するため、リアクションの多いチャンネルではリクエスト数とファイルサイズが大きくなります（CSV / TXT / HTML は件数のみ）。Python からは `diskit.export.export_channels()` で同じことができます。
+
+### DM 応答エージェント（`diskit.agent`）
+
+指定した 1 つの DM チャンネルを監視し、受信メッセージを OpenAI 互換 API（既定は Google AI Studio の `gemma-4-26b-a4b-it`）へ送って返信します。
+
+- API を呼ぶ前にタイピング表示を出し、生成中は定期的に送り直します。
+- 返信は受信メッセージへのリプライとして送信します。
+- `RESPONSE_AGENT_STREAM=true`（`--stream`）でストリームモード。1 トークン目で返信を送信し、以降はそのメッセージを編集してストリーミング表示にします。
+- 2000 文字を超える返答は Discord の上限で分割します。
+
+```bash
+export DISCORD_TOKEN='...'
+export DISCORD_CHANNEL_ID='DM チャンネル ID'
+export GOOGLE_API_KEY='...'
+python -m diskit.agent --stream
+# または: diskit-response-agent --channel-id DM_CHANNEL_ID --api-key KEY
+```
+
+環境変数: `DISCORD_TOKEN`、`DISCORD_CHANNEL_ID`（または `--channel-id`）、`GOOGLE_API_KEY` / `GEMINI_API_KEY`（または `--api-key`）、`RESPONSE_AGENT_BASE_URL`（既定 `https://generativelanguage.googleapis.com/v1beta/openai`）、`RESPONSE_AGENT_MODEL`（既定 `gemma-4-26b-a4b-it`）、`RESPONSE_AGENT_STREAM`、`RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`、`RESPONSE_AGENT_MAX_TOKENS`、`RESPONSE_AGENT_TEMPERATURE`、`RESPONSE_AGENT_TYPING_INTERVAL`（既定 8 秒）、`RESPONSE_AGENT_EDIT_INTERVAL`（既定 0.8 秒）。
+
+systemd ユニットと環境ファイルの例は [`deploy/`](deploy) にあります。`deploy/diskit-response-agent.service` を `/etc/systemd/system/` に、`deploy/diskit-response-agent.env.example` を `/etc/diskit-response-agent.env`（mode 600）にコピーして値を設定し、`sudo systemctl enable --now diskit-response-agent` で起動します。ユニットは `/opt/diskit` に配置したリポジトリと venv、`diskit` ユーザーを前提にしています。
+
 ## 主な機能
 
 - **Bot トークン不要** — Web 版と同じ API・同じヘッダーで、ユーザーアカウントとして動きます。
@@ -176,11 +225,11 @@ diskit get sessions                                 # 接続中の各セッシ�
 
 ## 実装の根拠
 
-Web 版 Discord の通信を記録した HAR（2026-10-13）をもとに、ヘッダーと Gateway のプロトコルを合わせています。
+Web 版 Discord の通信を記録した HAR（2026-12-23）をもとに、ヘッダーと Gateway のプロトコルを合わせています。
 
 - **REST** — `https://discord.com/api/v9`。`authorization` は生のトークン（`Bearer` なし）。`x-super-properties`（ブラウザ情報の base64）、`x-discord-locale`、`x-discord-timezone`、`x-debug-options`、`sec-ch-ua` 系、`referer: https://discord.com/channels/@me` を Web 版と同じ値で送ります。`User-Agent` と `x-super-properties` の中身は同じ値から生成するので食い違いません。
 - **Gateway** — `wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream`。HELLO → IDENTIFY（`capabilities: 1767421`、`properties` は上と同じ）→ READY、ハートビートは 41.25 秒ごと。受信は 1 本の zlib ストリームで、`00 00 ff ff` で区切って伸長します。
-- **ビルド番号** — `diskit/constants.py` の `CLIENT_BUILD_NUMBER`（記録時点で 634304）。古くても拒否はされませんが、気になるときは `Client(build_number=...)` で上書きできます。
+- **ビルド番号** — `diskit/constants.py` の `CLIENT_BUILD_NUMBER`（記録時点で 700444）。古くても拒否はされませんが、気になるときは `Client(build_number=...)` で上書きできます。
 - **ステータス・カスタムステータス（protobuf）** — Web 版は設定を JSON ではなく protobuf で保存しています（`PATCH /users/@me/settings-proto/1`、本文は base64 の `PreloadedUserSettings`）。カスタムステータス・絵文字・オンライン状態・状態のタイマーを変えた HAR（2026-10-14、計 18 回の PATCH）から、送っているのはフィールド 11（status / custom_status / show_current_game / 状態の期限 / 状態変更時刻）だけで、解除はそのフィールドを省いて送ることだと分かりました。絵文字は `CustomStatus` に Unicode 文字列（`❤️`）またはサーバー絵文字の id と名前で入ります。[settings_proto.py](diskit/settings_proto.py) に依存なしの最小エンコーダを置き、テストで記録したバイト列と完全一致することを確認しています。`set_custom_status()` は保存と同時に Gateway の op 3 も送るので、Web 版と同じ 2 リクエストになります。実機で設定・読み戻し・解除まで確認済みです。旧 JSON の `/users/@me/settings` は `custom_status` が `null` のまま更新されないので、読むときも `get_status_settings()` を使ってください。
   なお**他人に見えるのは保存値ではなくプレゼンス**です。接続中のセッションが op 3 でカスタムステータスを流している間だけ表示されます。`set_custom_status()` は diskit の Gateway セッションが開いていればその場で流しますが、スクリプトが終われば消えます。公式クライアントは次回接続時（アプリの再起動・タブの再読み込み）に保存値を流し始めます。他端末での変更をその場では流し直さないことを実測で確認しています。
 
@@ -221,6 +270,7 @@ python -m pytest tests
 
 - **[d60/twikit](https://github.com/d60/twikit)**（[@d60](https://github.com/d60)）— `Client` / `Result` / モデルの設計はここから来ています。
 - **[discord-userdoccers](https://github.com/discord-userdoccers/discord-userdoccers)** — ユーザーアカウント向け API の非公式ドキュメント。
+- **[Tyrrrz/DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)**（[@Tyrrrz](https://github.com/Tyrrrz)）— エクスポート機能のコマンド体系、出力形式（HTML のスタイル・JSON スキーマ・CSV・TXT）、ファイル命名、フィルタ文法、スレッド取得やメッセージ走査の手順は、このプロジェクト（MIT）を読んで Python に移植したものです。
 - すきくん **[八雲ゆかり](https://x.com/yukari_557fd8) さま** ([@yukari-557fd8](https://github.com/yukari-557fd8)) - twikit のときからずっと。
 
 ## 免責事項

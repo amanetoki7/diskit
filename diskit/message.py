@@ -401,6 +401,15 @@ class Message:
         return self.type == MessageType.REPLY
 
     @property
+    def is_edited(self) -> bool:
+        return self.edited_timestamp is not None
+
+    @property
+    def edited_at(self) -> datetime | None:
+        """Alias of :attr:`edited_timestamp`."""
+        return self.edited_timestamp
+
+    @property
     def is_system(self) -> bool:
         """System messages (joins, pins, boosts) cannot be replied to or edited."""
         return self.type not in (
@@ -449,11 +458,35 @@ class Message:
         """
         Edits this message (yours only).
 
+        Like the web client, editing a reply suppresses the reply ping unless
+        the referenced author is already mentioned, and adding files keeps
+        the existing attachments unless `attachments` is passed explicitly.
+
         See Also
         --------
         Client.edit_message
         """
+        if 'allowed_mentions' not in kwargs and self.type == MessageType.REPLY:
+            referenced = self.referenced_message
+            if (referenced is not None and referenced.author is not None
+                    and referenced.author.id not in self.mentioned_ids):
+                kwargs['allowed_mentions'] = {
+                    'parse': ['users', 'roles', 'everyone'], 'replied_user': False}
+        if kwargs.get('files') and 'attachments' not in kwargs:
+            kwargs['attachments'] = [{'id': a.id} for a in self.attachments]
         return await self._client.edit_message(self.channel_id, self.id, content, **kwargs)
+
+    async def suppress_embeds(self, suppress: bool = True) -> Message:
+        """
+        Toggles the embeds of this message (the web client's "Suppress
+        embeds" action).
+        """
+        flags = self.flags
+        if suppress:
+            flags |= MessageFlags.SUPPRESS_EMBEDS
+        else:
+            flags &= ~MessageFlags.SUPPRESS_EMBEDS
+        return await self.edit(flags=flags)
 
     async def delete(self):
         """

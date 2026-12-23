@@ -14,6 +14,7 @@ from httpx import AsyncClient, Response
 from ..channel import Channel, Invite, channel_from_data
 from ..constants import (
     API_BASE,
+    BROWSER_VERSION,
     CLIENT_BUILD_NUMBER,
     DOMAIN,
     MAX_ATTACHMENTS,
@@ -186,7 +187,7 @@ class Client:
 
         # One browser "launch" per client: the ids inside the fingerprint
         # are minted once and reused on every request and on IDENTIFY.
-        browser_version = self._user_agent.split('Chrome/')[-1].split(' ')[0] if 'Chrome/' in self._user_agent else '155.0.0.0'
+        browser_version = self._user_agent.split('Chrome/')[-1].split(' ')[0] if 'Chrome/' in self._user_agent else BROWSER_VERSION
         self.super_properties: dict = build_super_properties(
             user_agent=self._user_agent,
             browser_version=browser_version,
@@ -232,7 +233,7 @@ class Client:
     @property
     def _base_headers(self) -> dict[str, str]:
         """
-        Headers the web client sends on every API call (2026-10-13).
+        Headers the web client sends on every API call (2026-12-23).
         """
         headers = {
             'accept': '*/*',
@@ -1147,13 +1148,88 @@ class Client:
         raise UnknownMessage(f'status: 404, code: 10008, message: "Unknown Message {message_id}"',
                              code=10008)
 
+    async def upload_files(self, channel_id: str, files) -> list[dict]:
+        """
+        Uploads attachments through the endpoint the current web client uses
+        (``POST /channels/{id}/attachments``), returning the attachment
+        payloads to include when sending or editing a message.
+
+        Parameters
+        ----------
+        channel_id : :class:`str`
+        files
+            Same forms :func:`send_message` accepts.
+
+        Returns
+        -------
+        list[:class:`dict`]
+            ``{'id', 'filename', 'uploaded_filename'}`` per file, ready for
+            the ``attachments`` field of a message.
+        """
+        prepared = _prepare_files(files)
+        if not prepared:
+            return []
+        uploaded = await self._upload_prepared(channel_id, prepared, allow_legacy=False)
+        return uploaded or []
+
+    async def _upload_prepared(self, channel_id: str, prepared: list[tuple[str, bytes, str]],
+                               *, allow_legacy: bool = False) -> list[dict] | None:
+        descriptors = [
+            {
+                'id': str(uuid.uuid4()),
+                'filename': name,
+                'file_size': len(data),
+                'is_clip': False,
+                'original_content_type': content_type,
+            }
+            for name, data, content_type in prepared
+        ]
+        result, _ = await self.post(
+            f'/channels/{as_id(channel_id)}/attachments', json={'files': descriptors},
+            raise_exception=not allow_legacy)
+        uploaded = (result or {}).get('attachments') if isinstance(result, dict) else None
+        if (not isinstance(uploaded, list) or len(uploaded) < len(prepared)
+                or not all(isinstance(meta, dict) and meta.get('upload_url')
+                           and meta.get('upload_filename') for meta in uploaded[:len(prepared)])):
+            if allow_legacy:
+                return None
+            raise DiscordException(
+                f'Attachment upload endpoint returned no upload URLs: {result!r}')
+        attachments: list[dict] = []
+        for index, ((name, data, _content_type), meta) in enumerate(zip(prepared, uploaded)):
+            upload_url = meta['upload_url']
+            upload_filename = meta['upload_filename']
+            response = await self.http.put(
+                upload_url, content=data,
+                headers={'content-type': 'application/octet-stream'})
+            if response.status_code >= 400:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = response.text
+                raise exception_from_response(response.status_code, body, response.headers)
+            attachments.append({
+                'id': str(index),
+                'filename': name,
+                'uploaded_filename': upload_filename,
+            })
+        return attachments
+
+    async def _try_upload_files(self, channel_id: str, prepared: list[tuple[str, bytes, str]]
+                                ) -> list[dict] | None:
+        """
+        Uploads via the current attachment endpoint, or returns None when the
+        response does not look like it (so a legacy multipart send can run).
+        """
+        return await self._upload_prepared(channel_id, prepared, allow_legacy=True)
+
     async def send_message(
         self,
         channel_id: str,
         content: str | None = None,
         *,
         files=None,
-        reply_to: str | Message | None = None,
+        reply_to: str | Message | Any | None = None,
         mention_author: bool = True,
         tts: bool = False,
         embeds: list[dict] | None = None,
@@ -1162,6 +1238,7 @@ class Client:
         suppress_embeds: bool = False,
         silent: bool = False,
         allowed_mentions: dict | None = None,
+        fail_if_not_exists: bool | None = None,
         nonce: str | None = None,
         **fields
     ) -> Message:
@@ -1176,7 +1253,7 @@ class Client:
         files : path | bytes | (filename, bytes) | file object | list of those
             Up to ten attachments. A filename starting with ``SPOILER_`` is
             shown as a spoiler.
-        reply_to : :class:`str` | :class:`Message`, default=None
+        reply_to : :class:`str` | :class:`Message` | :class:`MessageReference`, default=None
             The message to reply to.
         mention_author : :class:`bool`, default=True
             Whether the reply pings its author.
@@ -1196,6 +1273,8 @@ class Client:
             Send without a notification (``@silent``).
         allowed_mentions : :class:`dict`, default=None
             Raw allowed-mentions object; overrides `mention_author`.
+        fail_if_not_exists : :class:`bool`, default=None
+            Optional legacy field; the current web client omits it.
         nonce : :class:`str`, default=None
             Defaults to a fresh snowflake, like the web client.
         **fields
@@ -1224,11 +1303,15 @@ class Client:
             flags |= MessageFlags.SUPPRESS_NOTIFICATIONS
         body['flags'] = flags
         if reply_to is not None:
-            ref: dict[str, Any] = {'channel_id': as_id(channel_id), 'message_id': as_id(reply_to),
-                                   'type': 0, 'fail_if_not_exists': False}
+            ref: dict[str, Any] = {
+                'channel_id': as_id(channel_id),
+                'message_id': as_id(getattr(reply_to, 'message_id', None) or reply_to),
+            }
             guild_id = getattr(reply_to, 'guild_id', None)
             if guild_id:
-                ref['guild_id'] = guild_id
+                ref['guild_id'] = as_id(guild_id)
+            if fail_if_not_exists is not None:
+                ref['fail_if_not_exists'] = bool(fail_if_not_exists)
             body['message_reference'] = ref
             if allowed_mentions is None and not mention_author:
                 allowed_mentions = {'parse': ['users', 'roles', 'everyone'], 'replied_user': False}
@@ -1243,13 +1326,41 @@ class Client:
 
         prepared = _prepare_files(files)
         if prepared:
-            body['attachments'] = [
-                {'id': str(i), 'filename': name} for i, (name, _, _) in enumerate(prepared)]
-            data, _ = await self.post(f'/channels/{as_id(channel_id)}/messages',
-                                      json=body, files=prepared)
+            uploaded = await self._try_upload_files(channel_id, prepared)
+            if uploaded is not None:
+                body['attachments'] = uploaded
+                data, _ = await self.post(f'/channels/{as_id(channel_id)}/messages', json=body)
+            else:
+                # Older endpoint shape: multipart to /messages. Kept for
+                # compatibility with mocks and servers predating pre-upload.
+                body['attachments'] = [
+                    {'id': str(i), 'filename': name} for i, (name, _, _) in enumerate(prepared)]
+                data, _ = await self.post(f'/channels/{as_id(channel_id)}/messages',
+                                          json=body, files=prepared)
         else:
             data, _ = await self.post(f'/channels/{as_id(channel_id)}/messages', json=body)
         return Message(self, data)
+
+    async def reply(
+        self,
+        channel_id: str,
+        message_id: Any = None,
+        content: str | None = None,
+        *,
+        reply_to: Any = None,
+        **kwargs
+    ) -> Message:
+        """
+        Replies to a message (`send_message` with ``reply_to`` set).
+
+        Accepts ``client.reply(channel_id, message_id, 'text')`` or
+        ``client.reply(channel_id, 'text', reply_to=message)``.
+        """
+        if reply_to is not None and content is None and message_id is not None:
+            # reply(channel_id, 'text', reply_to=message)
+            content, message_id = message_id, reply_to  # type: ignore[assignment]
+        target = reply_to if reply_to is not None else message_id
+        return await self.send_message(channel_id, content, reply_to=target, **kwargs)
 
     async def edit_message(
         self,
@@ -1260,6 +1371,9 @@ class Client:
         embeds: list[dict] | None = None,
         flags: int | None = None,
         attachments: list[dict] | None = None,
+        components: list[dict] | None = None,
+        allowed_mentions: dict | None = None,
+        files=None,
         **fields
     ) -> Message:
         """
@@ -1271,6 +1385,11 @@ class Client:
         attachments : list[:class:`dict`], default=None
             The attachments to *keep* (``[{'id': ...}]``); omit to keep all,
             pass ``[]`` to remove all.
+        files : path | bytes | (filename, bytes) | file object | list of those
+            New attachments to add, uploaded before the PATCH the way the
+            current web client does it.
+        components : list[:class:`dict`], default=None
+        allowed_mentions : :class:`dict`, default=None
         flags : :class:`int`
             e.g. :attr:`MessageFlags.SUPPRESS_EMBEDS` to drop the previews.
         """
@@ -1281,8 +1400,16 @@ class Client:
             body['embeds'] = embeds
         if flags is not None:
             body['flags'] = flags
-        if attachments is not None:
-            body['attachments'] = attachments
+        if components is not None:
+            body['components'] = components
+        if allowed_mentions is not None:
+            body['allowed_mentions'] = allowed_mentions
+        if files:
+            uploaded = await self.upload_files(channel_id, files)
+            kept = [_attachment_dict(a) for a in (attachments or [])]
+            body['attachments'] = kept + uploaded
+        elif attachments is not None:
+            body['attachments'] = [_attachment_dict(a) for a in attachments]
         data, _ = await self.patch(
             f'/channels/{as_id(channel_id)}/messages/{as_id(message_id)}', json=body)
         return Message(self, data)
@@ -1357,13 +1484,28 @@ class Client:
         data, _ = await self.get(f'/channels/{as_id(channel_id)}/pins')
         return [Message(self, m) for m in data]
 
-    async def trigger_typing(self, channel_id: str) -> None:
+    async def trigger_typing(self, channel_id: str) -> dict | None:
         """
         Shows "is typing..." for about ten seconds (or until a message is
         sent). Sending one before a reply looks a lot more human than an
         instant answer.
+
+        The current endpoint answers 200 with slowmode information
+        (``message_send_cooldown_ms``, ``thread_create_cooldown_ms``); that
+        body is returned as a dict, or None when Discord answers 204.
+
+        Returns
+        -------
+        dict | None
         """
-        await self.post(f'/channels/{as_id(channel_id)}/typing')
+        data, _ = await self.post(f'/channels/{as_id(channel_id)}/typing')
+        return data if isinstance(data, dict) else None
+
+    async def typing(self, channel_id: str) -> dict | None:
+        """Alias of :func:`trigger_typing`."""
+        return await self.trigger_typing(channel_id)
+
+    send_typing = trigger_typing
 
     async def ack_message(self, channel_id: str, message_id: str | None,
                           manual: bool = False, mention_count: int = 0) -> dict | None:
@@ -1622,6 +1764,27 @@ class Client:
     async def leave_thread(self, thread_id: str) -> None:
         await self.delete(f'/channels/{as_id(thread_id)}/thread-members/@me')
 
+    async def search_threads(self, channel_id: str, archived: bool = False, offset: int = 0,
+                             limit: int = 25, sort_by: str = 'last_message_time') -> dict | None:
+        """
+        One page of a channel's threads (``/channels/{id}/threads/search``),
+        the endpoint the web client's thread browser uses and the only one a
+        user account can list threads through.
+
+        Returns
+        -------
+        :class:`dict` | None
+            ``{'threads': [...], 'has_more': bool, 'total_results': int}``;
+            None when the channel refuses (no access or no threads).
+        """
+        params = {'sort_by': sort_by, 'sort_order': 'desc',
+                  'archived': str(archived).lower(), 'offset': int(offset), 'limit': int(limit)}
+        data, response = await self.get(f'/channels/{as_id(channel_id)}/threads/search',
+                                        params=params, raise_exception=False)
+        if response.status_code >= 400:
+            return None
+        return data if isinstance(data, dict) else None
+
     async def get_archived_threads(self, channel_id: str, private: bool = False,
                                    before: str | None = None, limit: int = 50) -> list[Channel]:
         kind = 'private' if private else 'public'
@@ -1780,6 +1943,21 @@ class Client:
 
 
 # ---- helpers --------------------------------------------------------------
+
+def _attachment_dict(attachment: Any) -> dict:
+    """The JSON object an edit's ``attachments`` list wants for one item."""
+    if isinstance(attachment, dict):
+        return dict(attachment)
+    raw = getattr(attachment, '_data', None)
+    if isinstance(raw, dict):
+        return dict(raw)
+    item: dict[str, Any] = {'id': as_id(attachment)}
+    for key in ('filename', 'description', 'duration_secs', 'waveform'):
+        value = getattr(attachment, key, None)
+        if value is not None:
+            item[key] = value
+    return item
+
 
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj, separators=(',', ':'), ensure_ascii=False)
