@@ -107,6 +107,11 @@ class ResponseAgent:
         self._idle_timers: dict[str, asyncio.TimerHandle] = {}
         self._queue: asyncio.Queue[Message | _IdleCheck | None] | None = None
 
+    @property
+    def web_search(self) -> bool:
+        """Whether action turns can look things up: enabled, and offered by this API."""
+        return bool(self.config.web_search and getattr(self.llm, 'supports_web_search', False))
+
     # ---- monitored targets, friendship and reservations ---------------
 
     def _track_user(self, channel_id: str, user_id: str | None) -> None:
@@ -633,8 +638,9 @@ class ResponseAgent:
             detail = exc.detail if isinstance(exc, LLMError) else None
             logger.warning('DM action failed in %s (%s, code=%s)%s', channel,
                            type(exc).__name__, code, f': {detail}' if detail else '')
-        logger.info('DM turn channel=%s trigger=%s sent=%d reactions=%d ended=%s',
-                    channel, 'idle' if idle else incoming_id, len(turn.sent), turn.reactions, turn.ended)
+        logger.info('DM turn channel=%s trigger=%s sent=%d reactions=%d ended=%s searches=%d',
+                    channel, 'idle' if idle else incoming_id, len(turn.sent), turn.reactions,
+                    turn.ended, turn.searches)
         return turn.sent[0] if turn.sent else None
 
     async def handle_message(
@@ -741,9 +747,10 @@ class ResponseAgent:
         prompt = ('amanetoki-v2' if self.config.system_prompt == DEFAULT_SYSTEM_PROMPT
                   else 'custom' if self.config.system_prompt else 'none')
         logger.info('watching DM channels %s as %s (stream=%s, model=%s, prompt=%s, '
-                    'actions=%s, proactive=%s)', sorted(self.channel_ids), self._self_id,
-                    self.config.stream and not self.config.actions, self.config.model, prompt,
-                    self.config.actions, self.config.proactive_channel_ids)
+                    'actions=%s, proactive=%s, web_search=%s)', sorted(self.channel_ids),
+                    self._self_id, self.config.stream and not self.config.actions,
+                    self.config.model, prompt, self.config.actions,
+                    self.config.proactive_channel_ids, self.config.actions and self.web_search)
         await self._sync_ready(ready)
 
         queue: asyncio.Queue[Message | _IdleCheck | None] = asyncio.Queue()

@@ -10,8 +10,9 @@ import httpx
 import pytest
 
 from diskit import AgentConfig, Client, Message, OpenAICompatibleClient, ResponseAgent
-from diskit.agent.actions import MAX_ROUNDS, MAX_WRITES
+from diskit.agent.actions import MAX_ROUNDS, MAX_WRITES, ActionTurn
 from diskit.agent.config import build_config
+from diskit.agent.llm import LLMError
 from diskit.errors import Forbidden, UnknownMessage
 
 
@@ -191,9 +192,11 @@ def mixed_turn(tmp_path, mention, base_url, answer):
     return requests
 
 
-def check_first_request(payload, functions, system, data):
+def check_first_request(payload, functions, system, data, *, search):
     assert payload['model'] == 'gpt-6.2-sol' and payload['tool_choice'] == 'required'
-    assert set(functions) == {'send_message', 'add_reaction', 'end_turn', 'get_history', 'get_message'}
+    assert set(functions) == {'send_message', 'add_reaction', 'end_turn', 'get_history',
+                              'get_message'} | ({'web_search'} if search else set())
+    assert ('### 調べもの' in system['content']) is search
     for fn in functions.values():
         schema = fn['parameters']
         assert fn['strict'] and schema['additionalProperties'] is False
@@ -220,7 +223,8 @@ def test_openai_responses_to_discord_mixed_turn(tmp_path, mention):
     assert payload['max_output_tokens'] == 2048
     assert not {'messages', 'stream', 'max_tokens', 'max_completion_tokens'} & payload.keys()
     assert all(t['type'] == 'function' and 'function' not in t for t in payload['tools'])
-    check_first_request(payload, {t['name']: t for t in payload['tools']}, *payload['input'])
+    check_first_request(payload, {t['name']: t for t in payload['tools']}, *payload['input'],
+                        search=True)
     followup = requests[1][1]['input']
     assert followup[:2] == payload['input']
     assert followup[2:5] == [
@@ -239,7 +243,7 @@ def test_chat_completions_to_discord_mixed_turn(tmp_path, mention):
     assert payload['stream'] is False
     assert payload['max_tokens'] == 2048 and 'max_completion_tokens' not in payload
     check_first_request(payload, {t['function']['name']: t['function'] for t in payload['tools']},
-                        *payload['messages'])
+                        *payload['messages'], search=False)
     followup = requests[1][1]['messages']
     assert followup[2] == {'role': 'assistant', 'content': None, 'tool_calls': FIRST}
     assert [m['tool_call_id'] for m in followup[3:]] == ['1', '2', '3']
@@ -499,6 +503,163 @@ def test_tool_loop_budgets_and_replayed_call_ids(tmp_path):
     client.writes.clear()
     run_turn(agent_for(tmp_path, client, Decisions([send(i, str(i)) for i in range(15)])))
     assert len(client.writes) == MAX_WRITES
+
+
+class Searching(Decisions):
+    """A model client that also offers web search."""
+
+    supports_web_search = True
+
+    def __init__(self, *batches, found=None):
+        super().__init__(*batches)
+        self.queries = []
+        self.found = found or {
+            'answer': 'Python 3.15.3 が最新。' + 'x' * 2000,
+            'sources': [{'title': f'page {i}', 'url': f'https://example.org/{i}'}
+                        for i in range(8)]}
+
+    async def web_search(self, query, *, timezone=None):
+        self.queries.append((query, timezone))
+        if isinstance(self.found, Exception):
+            raise self.found
+        return self.found
+
+
+def search(cid, query='Python 最新版'):
+    return call(cid, 'web_search', query=query)
+
+
+def tool_results(decisions, request=1):
+    return [json.loads(m['content']) for m in decisions.requests[request][0] if m['role'] == 'tool']
+
+
+def test_config_web_search_switch():
+    env = {'DISCORD_CHANNEL_ID': '123', 'OPENAI_API_KEY': 'k'}
+    assert build_config([], env).web_search
+    assert not build_config(['--no-web-search'], env).web_search
+    env['RESPONSE_AGENT_WEB_SEARCH'] = 'false'
+    assert not build_config([], env).web_search
+    assert build_config(['--web-search'], env).web_search
+
+
+def test_web_search_result_reaches_the_model_and_stays_out_of_the_log(tmp_path, caplog):
+    client = Discord(post(103, 'Pythonっていまいくつだっけ'))
+    decisions = Searching([search(1)], [send(2, '3.15.3だって\nhttps://example.org/0'), END])
+    agent = agent_for(tmp_path, client, decisions, timezone='Asia/Tokyo')
+    with caplog.at_level('DEBUG', logger='diskit.agent'):
+        assert run_turn(agent).content.startswith('3.15.3')
+    assert decisions.queries == [('Python 最新版', 'Asia/Tokyo')]
+    messages, tools = decisions.requests[0]
+    assert 'web_search' in {t['function']['name'] for t in tools}
+    assert '### 調べもの' in messages[0]['content']
+    [result] = tool_results(decisions)
+    assert len(result['answer']) == 1500 and result['answer'].startswith('Python 3.15.3')
+    assert [s['url'] for s in result['sources']] == [f'https://example.org/{i}' for i in range(5)]
+    assert 'ended=True searches=1' in caplog.text
+    assert all(s not in caplog.text for s in ('Python 最新版', 'example.org', 'いくつだっけ'))
+
+
+def test_web_search_budget_query_length_and_failure(tmp_path, caplog):
+    client = Discord(post(103))
+    decisions = Searching(
+        [search(1, 'x' * 301), search(2, 'a'), search(3, 'b'), search(4, 'c')],
+        [send(5, 'わかんなかった'), END],
+        found=LLMError('boom', status_code=500, detail='type=server_error'))
+    with caplog.at_level('INFO', logger='diskit.agent'):
+        run_turn(agent_for(tmp_path, client, decisions))
+    assert [query for query, _ in decisions.queries] == ['a', 'b']
+    assert [r['error'] for r in tool_results(decisions)] == [
+        'query_too_long', 'search_failed', 'search_failed', 'search_limit']
+    assert [w[2] for w in client.writes] == ['わかんなかった']
+    assert 'DM search failed in 123 (LLMError): type=server_error' in caplog.text
+    assert 'searches=2' in caplog.text
+
+
+def test_web_search_needs_the_switch_a_capable_api_and_a_question(tmp_path):
+    client = Discord(post(103))
+
+    def offered(llm, idle=False, **overrides):
+        agent = agent_for(tmp_path, client, llm, **overrides)
+        turn = ActionTurn(agent, client.posts['103'], '2', '1', idle=idle, current=lambda: True)
+        return 'web_search' in turn._tools
+
+    assert offered(Searching())
+    assert not offered(Searching(), web_search=False)
+    assert not offered(Searching(), idle=True)
+    assert not offered(Decisions())
+    decisions = Searching([search(1)], [END])
+    run_turn(agent_for(tmp_path, client, decisions, web_search=False))
+    assert not decisions.queries
+    assert tool_results(decisions) == [{'error': 'unavailable_tool'}]
+    assert '調べもの' not in decisions.requests[0][0][0]['content']
+
+
+def searching_client(handler, base_url='https://api.openai.com/v1'):
+    return OpenAICompatibleClient('mock', model='gpt-6.2-sol', base_url=base_url,
+                                  transport=httpx.MockTransport(handler))
+
+
+def test_client_web_search_sends_only_the_query_and_returns_cited_pages():
+    page = 'https://www.python.org/downloads/'
+    body = {'status': 'completed', 'output': [
+        {'type': 'web_search_call', 'status': 'completed',
+         'action': {'type': 'search', 'query': 'python latest'}},
+        {'type': 'message', 'role': 'assistant', 'content': [{
+            'type': 'output_text',
+            'text': f'最新は 3.15.3 ([python.org]({page}?utm_source=openai))',
+            'annotations': [
+                {'type': 'url_citation', 'title': 'Download Python',
+                 'url': page + '?utm_source=openai'},
+                {'type': 'url_citation', 'title': 'again', 'url': page},
+                {'type': 'url_citation', 'title': 'Docs',
+                 'url': 'https://docs.python.org/3/?v=1&utm_source=chatgpt.com'},
+                {'type': 'url_citation', 'title': 'Kept',
+                 'url': 'https://example.org/?utm_source=openai&id=7'},
+                {'type': 'file_citation', 'url': 'https://ignored.example/'}]}]}]}
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json=body)
+
+    async def scenario(**kwargs):
+        async with searching_client(handler) as llm:
+            assert llm.supports_web_search
+            return await llm.web_search('Python 最新版', **kwargs)
+
+    assert asyncio.run(scenario(timezone='Asia/Tokyo')) == {
+        'answer': f'最新は 3.15.3 ([python.org]({page}))',
+        'sources': [{'title': 'Download Python', 'url': page},
+                    {'title': 'Docs', 'url': 'https://docs.python.org/3/?v=1'},
+                    {'title': 'Kept', 'url': 'https://example.org/?utm_source=openai&id=7'}]}
+    path, payload = seen[0]
+    assert path == '/v1/responses' and payload['model'] == 'gpt-6.2-sol'
+    assert payload['tool_choice'] == 'required' and payload['max_tool_calls'] == 4
+    assert payload['tools'] == [{'type': 'web_search', 'user_location': {
+        'type': 'approximate', 'timezone': 'Asia/Tokyo'}}]
+    assert [m['role'] for m in payload['input']] == ['system', 'user']
+    assert payload['input'][1]['content'] == 'Python 最新版' and '雨音とき' not in str(payload)
+    asyncio.run(scenario(timezone='UTC'))
+    assert seen[1][1]['tools'][0]['user_location'] == {'type': 'approximate'}
+
+
+@pytest.mark.parametrize('body', [
+    {'status': 'incomplete', 'output': [
+        {'type': 'message', 'content': [{'type': 'output_text', 'text': 'cut off'}]}]},
+    {'status': 'completed', 'output': [{'type': 'web_search_call', 'status': 'completed'}]},
+    {'status': 'completed', 'output': [
+        {'type': 'message', 'content': [{'type': 'refusal', 'refusal': 'no'}]}]},
+    {'status': 'completed'},
+])
+def test_client_web_search_rejects_unusable_answers(body):
+    async def scenario(base_url):
+        async with searching_client(lambda _: httpx.Response(200, json=body), base_url) as llm:
+            return await llm.web_search('q')
+
+    with pytest.raises(LLMError):
+        asyncio.run(scenario('https://api.openai.com/v1'))
+    with pytest.raises(LLMError, match='OpenAI'):
+        asyncio.run(scenario('https://llm.example/v1'))
 
 
 class Session:

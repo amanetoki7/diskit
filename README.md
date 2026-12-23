@@ -202,6 +202,7 @@ OpenAI では既定で Function Calling を使います。OpenAI API（`https://
 | `add_reaction(message_id, emoji)` | 過去の発言にも絵文字を付けられます。リアクションだけで終えても構いません |
 | `get_message(message_id)` | 表示済みの発言や、同じ DM の引用元を読み直します |
 | `get_history(before)` | 表示済みの ID より前の発言を、直近の履歴の範囲で最大 10 件取得します |
+| `web_search(query)` | Web で調べ、要約と出典の URL を受け取ります。URL を渡すとそのページを読みます |
 | `end_turn()` | 何も送らずに終了できます。この呼び出し以降の操作は実行しません |
 
 たとえば #101 が買い物、#102 が寒さ、#103 が「にゃーん」の場合、#101 に「なにかったの？」と引用返信し、「にゃーん」は通常送信、#102 には 🥶 だけ、という組み合わせができます。
@@ -215,9 +216,18 @@ Python 側で宛先を現在の DM に固定し、フレンド状態を確認し
 | `RESPONSE_AGENT_ACTIONS` | `--actions` / `--no-actions` | OpenAI で有効、Google で無効 |
 | `RESPONSE_AGENT_SEND_MESSAGES` | `--no-send-messages` で本文送信を停止 | 有効 |
 | `RESPONSE_AGENT_REACTIONS` | `--no-reactions` でリアクションを停止 | 有効 |
+| `RESPONSE_AGENT_WEB_SEARCH` | `--no-web-search` で Web 検索を停止 | 有効（OpenAI API のみ） |
 | `RESPONSE_AGENT_BURST_SECONDS` | `--burst-seconds` | 1.2 秒。0 で待ち時間なし |
 | `RESPONSE_AGENT_PROACTIVE_CHANNEL_IDS` | `--proactive-channel-id` | 空。自発的な声かけは無効 |
 | `RESPONSE_AGENT_PROACTIVE_AFTER` | `--proactive-after` | 3600 秒。最小 60 秒 |
+
+#### Web 検索
+
+OpenAI API では、いまの出来事や正確な事実が必要なときにモデルが `web_search` を呼べます。検索は OpenAI の Web 検索ツールで行い、わかったことは出典の URL を添えて送ります。雑談では検索しません。自発的な声かけのターンでは使えません。
+
+検索用のリクエストには、モデルが書いた検索語だけを送ります。DM の会話、メモ、人格の指示は含めません。検索語は 300 文字まで、検索は 1 ターンに 2 回までです。検索語はログに出さず、回数だけを `DM turn` の行の `searches` に出します。検索に失敗した場合もターンは続き、モデルは調べられなかったと答えられます。
+
+検索 1 回ごとに、OpenAI の Web 検索ツールの料金と、検索結果を読む分のトークン料金がかかります。検索語は相手の発言をもとにモデルが作るため、会話の話題が OpenAI と検索先に伝わります。使わない場合は `RESPONSE_AGENT_WEB_SEARCH=false` を指定します。
 
 #### 自分から話しかける
 
@@ -235,7 +245,7 @@ python -m diskit.agent --actions --channel-id 123 --proactive-channel-id 123 --p
 
 共通の[雨音とき](diskit/agent/amanetoki.md)は `diskit.agent.AMANETOKI_SYSTEM_PROMPT` からも使えます。`--system-prompt` / `--system-prompt-file` または `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE` で差し替えられます。CLI が環境変数に優先し、同じ指定元では UTF-8 ファイルを優先します。行動モードでは独自指定にも関数の使い方を追加します。同梱版では、書き手の確認や本人だけの返答を求められた場合に自動返信を見送ります。
 
-起動ログの `actions` と `proactive` でモードと声かけ対象を確認できます。`prompt=amanetoki-v2` は同梱版、`prompt=custom` は独自指定、`prompt=none` は人格指定なしです。CLI は標準エラーに起動のきっかけや送信数、リアクション数を出し、会話全文や API 入出力をローカルのログファイルには保存しません。API が行動判断のリクエストを拒否したときは、`DM action failed` の行に API が返したエラーの種類、対象の引数、説明文を出します。実行環境や API 提供元の記録は別です。Responses API の応答は、OpenAI 側の既定（`store`）に従って保存されます。
+起動ログの `actions`、`proactive`、`web_search` でモード、声かけ対象、検索の有無を確認できます。`prompt=amanetoki-v2` は同梱版、`prompt=custom` は独自指定、`prompt=none` は人格指定なしです。CLI は標準エラーに起動のきっかけや送信数、リアクション数を出し、会話全文や API 入出力をローカルのログファイルには保存しません。API が行動判断のリクエストを拒否したときは、`DM action failed` の行に API が返したエラーの種類、対象の引数、説明文を出します。実行環境や API 提供元の記録は別です。Responses API の応答は、OpenAI 側の既定（`store`）に従って保存されます。
 
 #### DM の履歴とメモ
 

@@ -173,6 +173,7 @@ OpenAI uses function calling by default. On the OpenAI API (`https://api.openai.
 | `add_reaction(message_id, emoji)` | React to a specific post. A reaction can be the only action |
 | `get_message(message_id)` | Read a known post or its referenced message again |
 | `get_history(before)` | Read up to ten older messages within the recent history window, starting before a known ID |
+| `web_search(query)` | Look something up on the web and get a summary with source URLs. A URL as the query reads that page |
 | `end_turn()` | Finish, optionally without sending anything. Subsequent calls in the batch are ignored |
 
 The runtime fixes the channel, checks friendship, and fetches quoted or reacted-to posts again to verify the channel and author. Deleted targets never turn into plain messages. Text mentions cannot ping anyone. Use `--no-mention-author` to disable reply notifications too.
@@ -184,9 +185,18 @@ Each turn permits up to six model decisions, twelve function calls, and five Dis
 | `RESPONSE_AGENT_ACTIONS` | `--actions` / `--no-actions` | On for OpenAI, off for Google |
 | `RESPONSE_AGENT_SEND_MESSAGES` | `--no-send-messages` disables text sends | On |
 | `RESPONSE_AGENT_REACTIONS` | `--no-reactions` disables reactions | On |
+| `RESPONSE_AGENT_WEB_SEARCH` | `--no-web-search` disables web lookups | On (OpenAI API only) |
 | `RESPONSE_AGENT_BURST_SECONDS` | `--burst-seconds` | 1.2 seconds, 0 disables the wait |
 | `RESPONSE_AGENT_PROACTIVE_CHANNEL_IDS` | `--proactive-channel-id` | Empty, no proactive turns |
 | `RESPONSE_AGENT_PROACTIVE_AFTER` | `--proactive-after` | 3600 seconds, minimum 60 |
+
+#### Web search
+
+On the OpenAI API the model can call `web_search` when it needs current events or exact facts. The lookup runs on OpenAI's hosted web search tool, and the reply carries the source URLs. Small talk does not trigger a search, and proactive turns cannot search.
+
+The search request holds only the query the model wrote. It contains no DM conversation, memory or persona instructions. A query is limited to 300 characters and a turn to two searches. Queries are never logged; the `DM turn` line reports the count as `searches`. A failed search does not end the turn, so the model can say it could not find out.
+
+Each search is billed at OpenAI's web search tool rate plus the tokens for the retrieved content. The model writes queries from what the other person said, so the topic of the conversation reaches OpenAI and the search provider. Set `RESPONSE_AGENT_WEB_SEARCH=false` to turn it off.
 
 #### Starting a conversation
 
@@ -204,7 +214,7 @@ With `--no-actions`, the agent quotes the incoming message and refreshes the typ
 
 The bundled [雨音とき persona](diskit/agent/amanetoki.md) is also available as `diskit.agent.AMANETOKI_SYSTEM_PROMPT`. Replace it with `--system-prompt` / `--system-prompt-file` or `RESPONSE_AGENT_SYSTEM_PROMPT` / `RESPONSE_AGENT_SYSTEM_PROMPT_FILE`. CLI flags take precedence over environment variables. Within each source the UTF-8 file wins. Action mode appends the tool instructions even with a custom persona. The bundled character leaves direct questions about authorship and requests for the account owner to the owner.
 
-Startup logs include `actions`, `proactive` and the persona setting (`prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`). The CLI logs triggers and action counts to stderr and keeps no local log file of full conversations or API payloads. When the API rejects an action request, the `DM action failed` line includes the error type, parameter and message the API returned. The runtime and API provider may keep separate records. OpenAI stores Responses API results according to its `store` default.
+Startup logs include `actions`, `proactive`, `web_search` and the persona setting (`prompt=amanetoki-v2`, `prompt=custom` or `prompt=none`). The CLI logs triggers and action counts to stderr and keeps no local log file of full conversations or API payloads. When the API rejects an action request, the `DM action failed` line includes the error type, parameter and message the API returned. The runtime and API provider may keep separate records. OpenAI stores Responses API results according to its `store` default.
 
 #### DM history and memory
 

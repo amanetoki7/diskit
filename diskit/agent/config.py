@@ -181,6 +181,9 @@ class AgentConfig:
         Completions elsewhere. Enabled by default for OpenAI.
     send_messages, reactions : :class:`bool`
         Allow the corresponding Discord operations in action mode.
+    web_search : :class:`bool`, default=True
+        Let action turns look things up with OpenAI's hosted web search.
+        Has no effect on other endpoints.
     burst_seconds : :class:`float`
         Wait for a pause between incoming messages before making a decision.
     proactive_channel_ids : list[:class:`str`] | None
@@ -255,6 +258,7 @@ class AgentConfig:
     actions: bool | None = None
     send_messages: bool = True
     reactions: bool = True
+    web_search: bool = True
     burst_seconds: float = 1.2
     proactive_channel_ids: list[str] | None = None
     proactive_after: float = 3600.0
@@ -438,6 +442,8 @@ def build_config(
                         help='allow sending text in action mode (default on)')
     parser.add_argument('--reactions', action=argparse.BooleanOptionalAction,
                         help='allow reactions in action mode (default on)')
+    parser.add_argument('--web-search', action=argparse.BooleanOptionalAction,
+                        help='allow web lookups in action mode on the OpenAI API (default on)')
     parser.add_argument('--burst-seconds', type=float,
                         default=float(_env(source, 'RESPONSE_AGENT_BURST_SECONDS', default=1.2)),
                         help='group incoming posts until this many quiet seconds (0 disables)')
@@ -551,6 +557,8 @@ def build_config(
                        parse_bool(_env(source, 'RESPONSE_AGENT_SEND_MESSAGES'), default=True)),
         reactions=(args.reactions if args.reactions is not None else
                    parse_bool(_env(source, 'RESPONSE_AGENT_REACTIONS'), default=True)),
+        web_search=(args.web_search if args.web_search is not None else
+                    parse_bool(_env(source, 'RESPONSE_AGENT_WEB_SEARCH'), default=True)),
         burst_seconds=args.burst_seconds,
         proactive_channel_ids=parse_channel_ids(
             args.proactive_channel_ids or _env(source, 'RESPONSE_AGENT_PROACTIVE_CHANNEL_IDS')),
